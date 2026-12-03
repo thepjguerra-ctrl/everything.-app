@@ -3521,9 +3521,16 @@ function TaskRow({ task, onToggle, onEdit, leadDue }) {
     const dueChip = dueChipEl;
     // Reminders: what it is on the left, when it's due on the right in red (in
     // place of the priority chip — reminders go by date, not priority).
-    const dueRight = leadDue && task.due && !task.done && React.createElement("span", { style: { flexShrink: 0, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap", color: overdue ? "#fff" : T.red, background: overdue ? T.red : "transparent", padding: overdue ? "2px 7px" : 0, borderRadius: 2 } },
-        (overdue ? "Overdue \u00B7 " : "") + shortDueLabel(task.due),
-        task.repeat === "monthly" && React.createElement("i", { className: "ti ti-repeat", title: "Repeats monthly", style: { fontSize: 11, marginLeft: 5, verticalAlign: "-1px" }, "aria-hidden": true }));
+    const dueRightDates = leadDue && task.due ? resolveToDate(task.due) : [];
+    const dueToday = dueRightDates.length === 1 && toISODate(dueRightDates[0]) === toISODate(new Date());
+    const repeatMark = task.repeat === "monthly" && React.createElement("i", { className: "ti ti-repeat", title: "Repeats monthly", style: { fontSize: 11, marginLeft: 5, verticalAlign: "-1px" }, "aria-hidden": true });
+    // Due today is the one time the date turns into a can't-miss block: solid
+    // red, white type, white keyline inside the edge.
+    const dueRight = leadDue && task.due && !task.done && (dueToday
+        ? React.createElement("span", { style: { flexShrink: 0, fontFamily: FONT_CONDENSED, fontSize: 13, fontWeight: 900, letterSpacing: "0.08em", textTransform: "uppercase", whiteSpace: "nowrap", color: "#fff", background: T.red, padding: "5px 11px", borderRadius: 3, outline: "1.5px solid #fff", outlineOffset: -4 } }, "Due today", repeatMark)
+        : React.createElement("span", { style: { flexShrink: 0, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap", color: overdue ? "#fff" : T.red, background: overdue ? T.red : "transparent", padding: overdue ? "2px 7px" : 0, borderRadius: 2 } },
+            (overdue ? "Overdue \u00B7 " : "") + shortDueLabel(task.due), repeatMark));
+
     return React.createElement("div", { className: "ev-row", style: { display: "flex", alignItems: "center", gap: 9, padding: "7px 0", borderBottom: `1px dashed ${T.lineSoft}` } },
         React.createElement(Checkbox, { done: task.done, onToggle: () => onToggle(task.id) }),
         React.createElement("span", { style: { flex: 1, fontSize: 13, lineHeight: 1.4, color: task.done ? T.ink3 : T.ink, textDecoration: task.done ? "line-through" : "none", minWidth: 0 } },
@@ -3555,8 +3562,10 @@ function TaskModal({ task, onSave, onDelete, onClose }) {
     // only survives for a legacy value the picker can't show (e.g. a date range).
     const usePicker = !due || /^\d{4}-\d{2}-\d{2}$/.test(due);
     const notesMic = useDictation(notes, setNotes);
-    return React.createElement("div", { onClick: onClose, style: { position: "absolute", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 } },
-        React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: 360, background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
+    // Round 14d: fixed to the screen (was absolute to the page) and scrollable
+    // inside, so Save can never end up below the bottom of a short window.
+    return React.createElement("div", { onClick: onClose, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: isMobile ? "flex-start" : "center", justifyContent: "center", zIndex: 80, padding: isMobile ? "4vh 0 0" : 0, boxSizing: "border-box" } },
+        React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: isMobile ? "94%" : 360, maxHeight: "94%", overflowY: "auto", boxSizing: "border-box", background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
             React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
                 React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 900, fontSize: 18, textTransform: "uppercase", letterSpacing: "0.02em", color: T.ink } }, "Edit Task"),
                 React.createElement("button", { onClick: onClose, style: C.iBtn(isMobile) },
@@ -4045,12 +4054,27 @@ function IdeaEditModal({ idea, onSave, onDelete, onClose }) {
                 React.createElement("button", { onClick: () => onDelete(idea.id), style: C.btnDanger },
                     React.createElement("i", { className: "ti ti-trash", style: { fontSize: 14 } }))))));
 }
+// Writing area that is only as tall as what's in it: starts a few lines high,
+// grows as you type, and scrolls once it reaches its max-height. (Round 14c —
+// the fixed half-screen box left a short note floating in a lot of empty grey.)
+function useAutoGrow(value) {
+    const ref = useRef(null);
+    useLayoutEffect(() => {
+        const el = ref.current;
+        if (!el)
+            return;
+        el.style.height = "auto";
+        el.style.height = (el.scrollHeight + 2) + "px";
+    }, [value]);
+    return ref;
+}
 // ── Project edit modal (outside App for stable reference) ─────────────────────
 function ProjectEditModal({ project, onSave, onClose }) {
     const isMobile = useIsMobile();
     const [name, setName] = useState(project.name || "");
     const [desc, setDesc] = useState(project.desc || "");
     const descMic = useDictation(desc, setDesc);
+    const descRef = useAutoGrow(desc);
     // Round 14: fixed + top-aligned on phones so the taller writing area and its
     // Save button stay on screen wherever the page behind is scrolled to.
     return (React.createElement("div", { onClick: onClose, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: isMobile ? "flex-start" : "center", justifyContent: "center", zIndex: 80, padding: isMobile ? "4vh 0 0" : 0, boxSizing: "border-box" } },
@@ -4063,7 +4087,7 @@ function ProjectEditModal({ project, onSave, onClose }) {
                 React.createElement("input", { autoFocus: true, value: name, onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Enter")
                         onSave({ ...project, name, desc }); }, placeholder: "Project name", style: { width: "100%", fontSize: 16, fontWeight: 700, fontFamily: FONT_CONDENSED, padding: "6px 0 10px", background: "transparent", border: "none", borderBottom: `2px solid ${T.line}`, color: T.ink, outline: "none", textTransform: "uppercase", boxSizing: "border-box" } })),
             React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 16 } },
-                React.createElement("textarea", { value: desc, onChange: e => setDesc(e.target.value), placeholder: "Description (optional)", rows: 8, style: { flex: 1, minWidth: 0, minHeight: isMobile ? "26vh" : "34vh", fontSize: isMobile ? 16 : 14, padding: "12px 14px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, resize: "vertical", outline: "none", boxSizing: "border-box", lineHeight: 1.5 } }),
+                React.createElement("textarea", { value: desc, onChange: e => setDesc(e.target.value), ref: descRef, placeholder: "Description (optional)", rows: 3, style: { flex: 1, minWidth: 0, minHeight: 96, maxHeight: isMobile ? "40vh" : "56vh", overflowY: "auto", fontSize: isMobile ? 16 : 14, padding: "12px 14px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, resize: "none", outline: "none", boxSizing: "border-box", lineHeight: 1.5 } }),
                 descMic.supported && React.createElement(MicBtn, { listening: descMic.listening, onToggle: descMic.toggle, small: true, style: { alignSelf: "flex-start" } })),
             React.createElement("div", { style: { display: "flex", gap: 8 } },
                 React.createElement("button", { onClick: () => onSave({ ...project, name, desc }), style: C.btnPrimary }, "Save"),
@@ -4075,6 +4099,7 @@ function ProjectItemEditModal({ item, onSave, onClose }) {
     const isMobile = useIsMobile();
     const [text, setText] = useState(item.text || "");
     const textMic = useDictation(text, setText);
+    const textRef = useAutoGrow(text);
     const save = () => { if (text.trim()) onSave(text); };
     // Round 14: fixed + top-aligned on phones so the taller writing area and its
     // Save button stay on screen wherever the page behind is scrolled to.
@@ -4086,7 +4111,7 @@ function ProjectItemEditModal({ item, onSave, onClose }) {
                     React.createElement("i", { className: "ti ti-x", style: { fontSize: 15 } }))),
             React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 16 } },
                 React.createElement("textarea", { autoFocus: true, value: text, onChange: e => setText(e.target.value), onKeyDown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
-                        save(); }, placeholder: "Item text…", rows: 10, style: { flex: 1, minWidth: 0, minHeight: isMobile ? "34vh" : "50vh", fontSize: isMobile ? 16 : 15, padding: "14px 16px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, resize: "vertical", outline: "none", boxSizing: "border-box", lineHeight: 1.55 } }),
+                        save(); }, ref: textRef, placeholder: "Item text…", rows: 4, style: { flex: 1, minWidth: 0, minHeight: 120, maxHeight: isMobile ? "46vh" : "62vh", overflowY: "auto", fontSize: isMobile ? 16 : 15, padding: "14px 16px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, resize: "none", outline: "none", boxSizing: "border-box", lineHeight: 1.55 } }),
                 textMic.supported && React.createElement(MicBtn, { listening: textMic.listening, onToggle: textMic.toggle, small: true, style: { alignSelf: "flex-start" } })),
             React.createElement("div", { style: { display: "flex", gap: 8 } },
                 React.createElement("button", { onClick: save, style: C.btnPrimary }, "Save"),
@@ -4782,6 +4807,23 @@ function App() {
     const [lightboxAttachment, setLightboxAttachment] = useState(null); // image attachment currently shown full-size in ImageLightbox, or null
     // Round 14 — one-time note that Must Happen became Reminders (existing users only).
     const [showR14Notice, setShowR14Notice] = useState(SHOW_R14_NOTICE_AT_BOOT);
+    // Round 14d — "moved to next month · Undo" after ticking a monthly reminder.
+    // Not persisted: it's a few-second safety net, gone on reload.
+    const [billUndo, setBillUndo] = useState(null);
+    useEffect(() => {
+        if (!billUndo)
+            return;
+        const timer = setTimeout(() => setBillUndo(null), 8000);
+        return () => clearTimeout(timer);
+    }, [billUndo]);
+    function undoBill() {
+        const u = billUndo;
+        if (!u)
+            return;
+        setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].map(t => t.id === u.taskId ? { ...t, due: u.prevDue, repeatDay: u.prevRepeatDay } : t); }); return n; });
+        setCompletedToday(prev => prev.filter(t => t.id !== u.copyId));
+        setBillUndo(null);
+    }
     function dismissR14Notice() {
         try {
             localStorage.setItem(R14_NOTICE_KEY, "1");
@@ -5299,10 +5341,13 @@ function App() {
             const stale = !!completedDate && completedDate !== todayIso;
             if (stale)
                 fileCompletedIntoLog(completedToday, completedDate);
-            setCompletedToday(prev => [...(stale ? [] : prev), { ...cur, id: uid(), done: true, repeat: null, repeatDay: null }]);
+            const copyId = uid();
+            setCompletedToday(prev => [...(stale ? [] : prev), { ...cur, id: copyId, done: true, repeat: null, repeatDay: null }]);
             setCompletedDate(todayIso);
             const keepDay = cur.repeatDay || (resolveToDate(cur.due)[0] || new Date()).getDate();
             setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].map(t => t.id === id ? { ...t, due: nextDue, repeatDay: keepDay } : t); }); return n; });
+            // Offer a way back: one mis-tap shouldn't cost a trip into the edit popup.
+            setBillUndo({ taskId: id, prevDue: cur.due, prevRepeatDay: cur.repeatDay ?? null, copyId, title: cur.title, nextDue });
             return;
         }
         setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].map(t => t.id === id ? { ...t, done: !t.done } : t); }); return n; });
@@ -5658,8 +5703,16 @@ function App() {
         // calendar as "DUE" rows. They aren't events: their menu opens the task,
         // and they never enter calendarEvents (so Archive past, the scheduling
         // inbox and backups don't see them as events).
-        const dueEvents = SECS.flatMap(s => plan[s.key] || []).filter(t => t.due && !t.done)
-            .map(t => ({ id: `due-${t.id}`, title: t.title, dayLabel: t.due, timeLabel: "", isDue: true, task: t }));
+        // A monthly bill also shows on its date in each of the next 11 months
+        // (isProjected: view-only, no checkbox — only the current one can be ticked).
+        const dueEvents = SECS.flatMap(s => plan[s.key] || []).filter(t => t.due && !t.done).flatMap(t => {
+            const base = { id: `due-${t.id}`, title: t.title, dayLabel: t.due, timeLabel: "", isDue: true, task: t };
+            const d = t.repeat === "monthly" ? resolveToDate(t.due) : [];
+            if (d.length !== 1)
+                return [base];
+            const day = t.repeatDay || d[0].getDate();
+            return [base, ...Array.from({ length: 11 }, (_, k) => ({ ...base, id: `due-${t.id}-m${k + 1}`, dayLabel: toISODate(dateInMonth(d[0].getFullYear(), d[0].getMonth() + k + 1, day)), isProjected: true }))];
+        });
         const resolved = [...calendarEvents, ...dueEvents].map(ev => ({ev, dates: resolveToDate(ev.dayLabel)}));
         function eventsForDate(date) {
             return resolved.filter(({dates}) => dates.some(d => d.getFullYear()===date.getFullYear() && d.getMonth()===date.getMonth() && d.getDate()===date.getDate())).map(x => x.ev);
@@ -5751,7 +5804,7 @@ function App() {
                                         : ev.isDue
                                             ? React.createElement("span", {style:{flexShrink:0,minWidth:52}}, React.createElement("span", {style:{fontSize:9,fontWeight:700,color:"#fff",background:T.red,padding:"2px 6px",borderRadius:2,letterSpacing:"0.08em",fontFamily:FONT_CONDENSED}}, "DUE"))
                                             : React.createElement("span", {style:{fontSize:10,color:T.ink3,flexShrink:0,minWidth:52,fontStyle:"italic"}}, "All day"),
-                                    ev.isDue && React.createElement(Checkbox, {done:false, onToggle:()=>toggleTask(ev.task.id)}),
+                                    ev.isDue && !ev.isProjected && React.createElement(Checkbox, {done:false, onToggle:()=>toggleTask(ev.task.id)}),
                                     React.createElement("span", {style:{flex:1,fontSize:13,fontWeight:500,color:T.ink,lineHeight:1.35}}, ev.title),
                                     React.createElement("button", {onClick:()=>ev.isDue?setModal(ev.task):setCalModal(ev), style:C.iBtn(isMobile)},
                                         React.createElement("i", {className:"ti ti-dots", style:{fontSize:13}}))
@@ -5766,8 +5819,8 @@ function App() {
         // Round 13: one row per day, stacked top to bottom (was seven narrow
         // columns side by side that cut every event title off after a few
         // letters). Each row shows every event that day in time order, with
-        // its full title. Tapping a row picks that day for Add Event and
-        // stays in Week view; tapping an event opens the event.
+        // its full title. Tapping a row opens that day in Day view (Round 14c —
+        // same as tapping a day in Month); tapping an event opens the event.
         function renderWeekView() {
             return React.createElement("div", {style:{display:"flex",flexDirection:"column",gap:6}},
                 weekDays.map((d,di) => {
@@ -5780,7 +5833,8 @@ function App() {
                     const isoStr = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
                     return React.createElement("div", {
                         key:di,
-                        onClick:()=>setCalDraftDay(isoStr),
+                        onClick:()=>{setCalDraftDay(isoStr);setCalMode("day");},
+                        title:"Open this day",
                         style:{display:"flex",alignItems:"stretch",gap:12,border:isT?`1.5px solid ${T.red}`:isSel?T.actionBorder:T.cardBorder,borderRadius:4,background:T.panel,boxShadow:isT?`0 0 0 3px rgba(224,48,48,0.09)`:T.cardShadow,padding:"10px 12px",cursor:"pointer",minWidth:0}
                     },
                         React.createElement("div", {style:{width:40,flexShrink:0}},
@@ -7710,6 +7764,9 @@ function App() {
             // Reuses ProjectItemEditModal for list items too — same generic {item, onSave, onClose} contract, nothing Project-specific inside it.
             listItemEdit && React.createElement(ProjectItemEditModal, { item: listItemEdit.item, onSave: (text) => saveListItemText(listItemEdit.listId, listItemEdit.item.id, text), onClose: () => setListItemEdit(null) }),
             confirmState && React.createElement(ConfirmModal, { title: confirmState.title, message: confirmState.message, confirmLabel: confirmState.confirmLabel, onConfirm: confirmState.onConfirm, onClose: () => setConfirmState(null) }),
+            billUndo && React.createElement("div", { role: "status", style: { position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: isMobile ? 88 : 28, zIndex: 85, display: "flex", alignItems: "center", gap: 14, padding: "10px 12px 10px 16px", background: T.ink, color: "#FFFFFF", borderRadius: 4, boxShadow: "0 6px 20px rgba(0,0,0,0.3)", fontSize: 12.5, maxWidth: "92vw", boxSizing: "border-box" } },
+                React.createElement("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, `Done. \u201C${billUndo.title}\u201D moved to ${shortDueLabel(billUndo.nextDue)}.`),
+                React.createElement("button", { onClick: undoBill, style: { flexShrink: 0, background: "transparent", border: "1.5px solid rgba(255,255,255,0.5)", borderRadius: 3, color: "#FFFFFF", cursor: "pointer", fontSize: 11.5, fontWeight: 700, padding: isMobile ? "8px 12px" : "4px 10px", letterSpacing: "0.04em", textTransform: "uppercase" } }, "Undo")),
             showR14Notice && React.createElement(RemindersNotice, { onClose: dismissR14Notice }),
             lightboxAttachment && React.createElement(FilePreview, { attachment: lightboxAttachment, onClose: () => setLightboxAttachment(null) }),
             tourOpen && React.createElement(GuidedTour, { setTab, onClose: closeTour }),
