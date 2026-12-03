@@ -358,7 +358,9 @@ const STORAGE_KEY = "everything-app-v1";
 // does (there is nothing to explain to them), so their flag is set right away.
 // The flag is its own device-local key, deliberately outside app state, so it
 // never travels in a backup or through sync.
-const R14_NOTICE_KEY = "everything-notice-reminders-seen";
+// "-2": the first wording (live for a few minutes) said items stayed put; they
+// now move to Today's Focus, so anyone who dismissed that one sees the right one once.
+const R14_NOTICE_KEY = "everything-notice-reminders-seen-2";
 const SHOW_R14_NOTICE_AT_BOOT = (() => {
     try {
         if (localStorage.getItem(R14_NOTICE_KEY))
@@ -454,7 +456,7 @@ function normalizeTask(t) {
         // Optional due date — same day-label format as calendar events
         // (weekday word, "YYYY-MM-DD", etc.), pinned to an absolute date so a
         // relative label like "Thursday" doesn't drift once that day passes.
-        due: typeof t.due === "string" && t.due ? pinDayLabel(t.due) : null,
+        due: typeof t.due === "string" && t.due ? normalizeDueLabel(t.due) : null,
         // Round 14 — monthly repeat (bills). repeatDay keeps the original
         // day-of-month so a bill due the 31st doesn't drift to the 28th for
         // good after February.
@@ -883,6 +885,16 @@ function migrateAppState(raw) {
             ? rawPlan[key].map(normalizeTask).filter(Boolean)
             : [];
     });
+    // ── Round 14: Must Happen became Reminders ────────────────────────────────
+    // A reminder has to have a due date. Anything in that section without one
+    // (everything that was in Must Happen) moves up to Today's Focus — moved,
+    // never dropped. Runs on every load/import/sync, so an undated item that
+    // arrives from a backup or a device on the old version lands in Focus too.
+    const undatedReminders = plan.doFirst.filter(t => !(t.due && resolveToDate(t.due).length));
+    if (undatedReminders.length) {
+        plan.doFirst = plan.doFirst.filter(t => !undatedReminders.includes(t));
+        plan.focus = [...plan.focus, ...undatedReminders.map(t => ({ ...t, section: "focus", due: null, repeat: null, repeatDay: null }))];
+    }
     // ── Round 12: Dump, Carried Over and Close the Day were removed ───────────
     // Anything still sitting in one of their stores is filed into Parked so it
     // stays visible — nothing is dropped. Deterministic on purpose (no
@@ -2768,6 +2780,23 @@ function parseDueInput(str) {
             return toISODate(dateInMonth(today.getFullYear(), mo, day));
         }
     }
+    return normalizeDueLabel(t);
+}
+// Stored form of a due date. Relative words get pinned (pinDayLabel), and a
+// typed numeric date — "12/9", "12/9/26", "12/9/2026" — becomes a real ISO date
+// so the app can show which weekday it is instead of echoing the digits back.
+function normalizeDueLabel(due) {
+    if (!due || typeof due !== "string")
+        return due;
+    const t = due.trim();
+    const m = t.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?$/);
+    if (m) {
+        const mo = parseInt(m[1]), day = parseInt(m[2]);
+        const y = m[3] ? (m[3].length === 2 ? 2000 + parseInt(m[3]) : parseInt(m[3])) : new Date().getFullYear();
+        const d = new Date(y, mo - 1, day);
+        if (mo >= 1 && mo <= 12 && d.getMonth() === mo - 1 && d.getDate() === day)
+            return toISODate(d);
+    }
     return pinDayLabel(t);
 }
 // Next due date for a monthly reminder: one month on from its current due date,
@@ -3489,16 +3518,21 @@ function TaskRow({ task, onToggle, onEdit, leadDue }) {
         (overdue ? "Overdue: " : "Due ") + (leadDue ? shortDueLabel(task.due) : formatDateLabel(task.due)),
         task.repeat === "monthly" && React.createElement("i", { className: "ti ti-repeat", title: "Repeats monthly", style: { fontSize: 10, marginLeft: 4, verticalAlign: "-1px" }, "aria-hidden": true }));
     // On a phone the leading date gets its own line so the title isn't squeezed.
-    const dueChip = dueChipEl && leadDue && isMobile ? React.createElement("div", { style: { marginBottom: 3 } }, dueChipEl) : dueChipEl;
+    const dueChip = dueChipEl;
+    // Reminders: what it is on the left, when it's due on the right in red (in
+    // place of the priority chip — reminders go by date, not priority).
+    const dueRight = leadDue && task.due && !task.done && React.createElement("span", { style: { flexShrink: 0, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap", color: overdue ? "#fff" : T.red, background: overdue ? T.red : "transparent", padding: overdue ? "2px 7px" : 0, borderRadius: 2 } },
+        (overdue ? "Overdue \u00B7 " : "") + shortDueLabel(task.due),
+        task.repeat === "monthly" && React.createElement("i", { className: "ti ti-repeat", title: "Repeats monthly", style: { fontSize: 11, marginLeft: 5, verticalAlign: "-1px" }, "aria-hidden": true }));
     return React.createElement("div", { className: "ev-row", style: { display: "flex", alignItems: "center", gap: 9, padding: "7px 0", borderBottom: `1px dashed ${T.lineSoft}` } },
         React.createElement(Checkbox, { done: task.done, onToggle: () => onToggle(task.id) }),
         React.createElement("span", { style: { flex: 1, fontSize: 13, lineHeight: 1.4, color: task.done ? T.ink3 : T.ink, textDecoration: task.done ? "line-through" : "none", minWidth: 0 } },
-            leadDue && dueChip,
             task.title,
             task.rolledFrom && !task.done && React.createElement("span", { style: { fontSize: 9.5, color: T.red, marginLeft: 5, fontWeight: 600 } }, "\u21A9 rolled"),
             !leadDue && dueChip,
             task.notes && !task.done && React.createElement("div", { style: { fontSize: 11, color: T.ink3, marginTop: 2, lineHeight: 1.4 } }, task.notes)),
-        !task.done && React.createElement("span", { style: { fontSize: 9, padding: "2px 6px", borderRadius: 2, flexShrink: 0, fontWeight: 700, ...priChip(task.priority) } }, task.priority),
+        dueRight,
+        !leadDue && !task.done && React.createElement("span", { style: { fontSize: 9, padding: "2px 6px", borderRadius: 2, flexShrink: 0, fontWeight: 700, ...priChip(task.priority) } }, task.priority),
         React.createElement("button", { onClick: () => onEdit(task), className: "ev-handle", style: C.iBtn(isMobile) },
             React.createElement("i", { className: "ti ti-dots", style: { fontSize: 14 }, "aria-hidden": true })));
 }
@@ -3506,12 +3540,20 @@ function TaskRow({ task, onToggle, onEdit, leadDue }) {
 function TaskModal({ task, onSave, onDelete, onClose }) {
     const isMobile = useIsMobile();
     const [title, setTitle] = useState(task.title), [section, setSection] = useState(task.section), [notes, setNotes] = useState(task.notes || ""), [priority, setPriority] = useState(task.priority || "medium");
-    const [due, setDue] = useState(task.due || "");
+    // Opens on a real date whenever the saved due resolves to one, so the picker
+    // (and the weekday line under it) has something to show.
+    const [due, setDue] = useState(() => { const d = task.due || ""; const r = d ? resolveToDate(d) : []; return r.length === 1 ? toISODate(r[0]) : d; });
     // Round 14 — "the 9th" style input + monthly repeat for bills.
     const [repeat, setRepeat] = useState(task.repeat === "monthly");
     const duePinned = due.trim() ? parseDueInput(due.trim()) : null;
     const dueDates = duePinned ? resolveToDate(duePinned) : [];
     const canRepeat = dueDates.length === 1;
+    // A reminder is defined by its date: no date, no saving it into Reminders.
+    const isReminder = section === "doFirst";
+    const needsDate = isReminder && dueDates.length === 0;
+    // Calendar picker for a plain date (or no date yet); the old free-text box
+    // only survives for a legacy value the picker can't show (e.g. a date range).
+    const usePicker = !due || /^\d{4}-\d{2}-\d{2}$/.test(due);
     const notesMic = useDictation(notes, setNotes);
     return React.createElement("div", { onClick: onClose, style: { position: "absolute", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 } },
         React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: 360, background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
@@ -3521,15 +3563,18 @@ function TaskModal({ task, onSave, onDelete, onClose }) {
                     React.createElement("i", { className: "ti ti-x", style: { fontSize: 15 } }))),
             React.createElement("div", { style: { marginBottom: 16 } },
                 React.createElement("input", { autoFocus: true, value: title, onChange: e => setTitle(e.target.value), style: { width: "100%", fontSize: 15, fontWeight: 600, fontFamily: "inherit", padding: "7px 0 10px", background: "transparent", border: "none", borderBottom: `2px solid ${T.line}`, color: T.ink, outline: "none", boxSizing: "border-box" } })),
-            React.createElement("span", { style: C.lbl }, "Priority"),
-            React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 14 } }, ["high", "medium", "low"].map(p => React.createElement("button", { key: p, onClick: () => setPriority(p), style: C.pill(priority === p, isMobile) }, p))),
+            !isReminder && React.createElement("span", { style: C.lbl }, "Priority"),
+            !isReminder && React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 14 } }, ["high", "medium", "low"].map(p => React.createElement("button", { key: p, onClick: () => setPriority(p), style: C.pill(priority === p, isMobile) }, p))),
             React.createElement("span", { style: C.lbl }, "Section"),
             React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 } }, SECS.map(s => React.createElement("button", { key: s.key, onClick: () => setSection(s.key), style: { ...C.pill(section === s.key, isMobile), fontSize: 10.5 } }, s.label))),
-            React.createElement("span", { style: C.lbl }, "Due (optional)"),
-            React.createElement("div", { style: { marginBottom: 4 } },
-                React.createElement("input", { value: due, onChange: e => setDue(e.target.value), placeholder: "e.g. Thursday, the 9th, 2026-08-20", style: { width: "100%", fontSize: 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box" } })),
-            due.trim() && formatDateLabel(duePinned) !== due.trim() && React.createElement("div", { style: { fontSize: 10.5, color: T.ink3, marginBottom: 10, paddingLeft: 2 } }, formatDateLabel(duePinned)),
-            (!due.trim() || formatDateLabel(duePinned) === due.trim()) && React.createElement("div", { style: { marginBottom: 8 } }),
+            React.createElement("span", { style: C.lbl }, isReminder ? "Due date" : "Due (optional)"),
+            React.createElement("div", { style: { marginBottom: 5 } }, usePicker
+                ? React.createElement("input", { type: "date", value: due, onChange: e => setDue(e.target.value), "aria-label": "Due date", style: { width: "100%", fontSize: isMobile ? 16 : 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${needsDate ? T.red : T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box", fontFamily: "inherit" } })
+                : React.createElement("input", { value: due, onChange: e => setDue(e.target.value), placeholder: "e.g. Thursday, the 9th, 12/9", style: { width: "100%", fontSize: isMobile ? 16 : 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${needsDate ? T.red : T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box", fontFamily: "inherit" } })),
+            // Which day that actually is — so "12/9" never needs looking up.
+            React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: needsDate ? T.red : T.ink, marginBottom: 10, paddingLeft: 2, minHeight: 16 } }, dueDates.length
+                ? formatDateLabel(duePinned)
+                : needsDate ? "Pick a due date. A reminder needs one." : ""),
             canRepeat && React.createElement("button", { type: "button", onClick: () => setRepeat(r => !r), title: "For bills and anything else due the same day every month", style: { display: "inline-flex", alignItems: "center", gap: 5, marginBottom: 12, padding: isMobile ? "8px 12px" : "4px 10px", borderRadius: 3, cursor: "pointer", fontSize: 10.5, fontWeight: 700, background: repeat ? T.ink : "transparent", color: repeat ? "#FFFFFF" : T.ink2, border: `1.5px solid ${repeat ? T.ink : T.lineSoft}` } },
                 React.createElement("i", { className: "ti ti-repeat", style: { fontSize: 12 }, "aria-hidden": true }),
                 repeat ? "Repeats monthly" : "Repeat monthly"),
@@ -3537,7 +3582,7 @@ function TaskModal({ task, onSave, onDelete, onClose }) {
                 React.createElement("textarea", { value: notes, onChange: e => setNotes(e.target.value), placeholder: "Note (optional)", rows: 4, style: { flex: 1, minWidth: 0, fontSize: 12, padding: "8px 10px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink2, resize: "none", outline: "none" } }),
                 notesMic.supported && React.createElement(MicBtn, { listening: notesMic.listening, onToggle: notesMic.toggle, small: true, style: { alignSelf: "flex-start" } })),
             React.createElement("div", { style: { display: "flex", gap: 8 } },
-                React.createElement("button", { onClick: () => onSave({ ...task, title, section, notes, priority, due: due.trim() ? duePinned : null, repeat: repeat && canRepeat ? "monthly" : null, repeatDay: repeat && canRepeat ? (task.repeat === "monthly" && task.repeatDay && task.due === duePinned ? task.repeatDay : dueDates[0].getDate()) : null }), style: C.btnPrimary }, "Save"),
+                React.createElement("button", { disabled: needsDate, title: needsDate ? "Pick a due date first" : undefined, onClick: () => !needsDate && onSave({ ...task, title, section, notes, priority, due: due.trim() ? duePinned : null, repeat: repeat && canRepeat ? "monthly" : null, repeatDay: repeat && canRepeat ? (task.repeat === "monthly" && task.repeatDay && task.due === duePinned ? task.repeatDay : dueDates[0].getDate()) : null }), style: { ...C.btnPrimary, opacity: needsDate ? 0.35 : 1, cursor: needsDate ? "not-allowed" : "pointer" } }, "Save"),
                 React.createElement("button", { onClick: () => onDelete(task.id), style: C.btnDanger },
                     React.createElement("i", { className: "ti ti-trash", style: { fontSize: 14 }, "aria-hidden": true })))));
 }
@@ -4074,8 +4119,9 @@ function RemindersNotice({ onClose }) {
         React.createElement("div", { role: "dialog", "aria-label": "What changed", style: { width: isMobile ? "100%" : 420, maxWidth: "100%", maxHeight: "100%", overflowY: "auto", boxSizing: "border-box", background: T.panel, border: `2px solid ${T.line}`, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 28px rgba(0,0,0,0.22)" } },
             React.createElement("div", { style: { fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.12em", color: T.red, marginBottom: 6 } }, "A quick update"),
             React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 900, fontSize: 21, textTransform: "uppercase", letterSpacing: "0.02em", color: T.ink, lineHeight: 1.1, marginBottom: 16 } }, "Must Happen is now Reminders."),
-            line("ti-bell", "Nothing was lost.", "Everything you had in Must Happen is still on your Today page, in the same card. It is just called Reminders now."),
-            line("ti-calendar-event", "Give a reminder a due date.", "It sorts by what is due soonest and shows up on that day in your Calendar."),
+            line("ti-arrow-up", "Your Must Happen items moved to Today\u2019s Focus.", "Nothing was lost. They are at the top of your Today page now."),
+            line("ti-bell", "Reminders is for things with a due date.", "Bills, deadlines, anything you need to remember by a certain day."),
+            line("ti-calendar-event", "They show up on your Calendar.", "Reminders sort by what is due soonest and appear on that day."),
             line("ti-repeat", "Bills can repeat monthly.", "Check one off and it moves itself to next month."),
             React.createElement("button", { autoFocus: true, onClick: onClose, style: { ...C.btnPrimary, width: "100%", marginTop: 6, padding: isMobile ? "13px" : "10px" } }, "Got it"))));
 }
@@ -4989,7 +5035,7 @@ function App() {
             n[section] = [...n[section], mk(t, section, extra && typeof extra === "object" ? extra : {})];
             return n;
         });
-        setTaskDraftInput(prev => ({ ...prev, [section]: "", [section + "__due"]: "", [section + "__rep"]: false }));
+        setTaskDraftInput(prev => ({ ...prev, [section]: "", [section + "__due"]: "", [section + "__rep"]: false, [section + "__need"]: false }));
     }
     // Idea edit/delete from modal
     function saveIdeaEdit(updated) {
@@ -5430,7 +5476,7 @@ function App() {
         const secExtra = isReminders && /^\d{4}-\d{2}-\d{2}$/.test(dueDraft) ? { due: dueDraft, repeat: repDraft ? "monthly" : null, repeatDay: repDraft ? parseInt(dueDraft.slice(8, 10)) : null } : undefined;
         const EMPTY_MSG = {
             focus: "No focus set yet. Add one below.",
-            doFirst: "No reminders yet. Add one with a due date below.",
+            doFirst: "No reminders yet. Add one below with its due date.",
             creative: "No making work yet.",
             lifeStuff: "Life admin is clear.",
             people: "No one to reach out to.",
@@ -5438,6 +5484,15 @@ function App() {
         };
         const secDraft = taskDraftInput[key] || "";
         const setSecDraft = v => setTaskDraftInput(p => ({ ...p, [key]: v }));
+        const needHint = isReminders && !!taskDraftInput[key + "__need"] && !secExtra;
+        const submitDraft = () => {
+            if (isReminders && !secExtra) {
+                if (secDraft.trim())
+                    setTaskDraftInput(p => ({ ...p, [key + "__need"]: true }));
+                return;
+            }
+            addTaskToSection(key, secDraft, secExtra);
+        };
         const placeholder = key === "focus" ? "Add focus item…" : isReminders ? "Add a reminder…" : "Add task…";
         return (React.createElement(React.Fragment, null,
             tasks.length === 0 && React.createElement("div", { style: { fontSize: 11, color: T.ink3, padding: "4px 0 6px" } }, EMPTY_MSG[key] || "Nothing here."),
@@ -5445,13 +5500,14 @@ function App() {
             React.createElement("div", { style: { display: "flex", gap: 6, marginTop: tasks.length > 0 ? 8 : 2, flexWrap: isReminders ? "wrap" : "nowrap", alignItems: "center" } },
                 React.createElement("input", { value: secDraft, onChange: e => setTaskDraftInput(p => ({ ...p, [key]: e.target.value })), onKeyDown: e => { if (e.key === "Enter") {
                         e.preventDefault();
-                        addTaskToSection(key, secDraft, secExtra);
+                        submitDraft();
                     } }, placeholder: placeholder, style: { flex: isReminders && isMobile ? "1 1 100%" : 1, minWidth: 0, fontSize: 12, padding: "5px 9px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none" } }),
-                isReminders && React.createElement("input", { type: "date", value: dueDraft, onChange: e => setTaskDraftInput(p => ({ ...p, [key + "__due"]: e.target.value })), title: "Due date", "aria-label": "Due date", style: { flexShrink: 0, width: isMobile ? 150 : 128, fontSize: isMobile ? 16 : 11.5, padding: "4px 6px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: dueDraft ? T.ink : T.ink3, outline: "none", fontFamily: "inherit", boxSizing: "border-box" } }),
+                needHint && React.createElement("div", { style: { order: 9, flexBasis: "100%", fontSize: 11, fontWeight: 600, color: T.red } }, "Pick a due date. A reminder needs one."),
+                isReminders && React.createElement("input", { type: "date", value: dueDraft, onChange: e => setTaskDraftInput(p => ({ ...p, [key + "__due"]: e.target.value })), title: "Due date", "aria-label": "Due date", style: { flexShrink: 0, width: isMobile ? 150 : 128, fontSize: isMobile ? 16 : 11.5, padding: "4px 6px", background: T.panelAlt, border: `1.5px solid ${needHint ? T.red : T.lineSoft}`, borderRadius: 3, color: dueDraft ? T.ink : T.ink3, outline: "none", fontFamily: "inherit", boxSizing: "border-box" } }),
                 isReminders && dueDraft && React.createElement("button", { type: "button", onClick: () => setTaskDraftInput(p => ({ ...p, [key + "__rep"]: !p[key + "__rep"] })), title: "Repeat every month (bills)", style: { flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4, padding: isMobile ? "8px 10px" : "4px 8px", borderRadius: 3, cursor: "pointer", fontSize: 10.5, fontWeight: 700, background: repDraft ? T.ink : "transparent", color: repDraft ? "#FFFFFF" : T.ink3, border: `1.5px solid ${repDraft ? T.ink : T.lineSoft}` } },
                     React.createElement("i", { className: "ti ti-repeat", style: { fontSize: 12 }, "aria-hidden": true }),
                     "Monthly"),
-                secDraft.trim() && React.createElement("button", { onClick: () => addTaskToSection(key, secDraft, secExtra), style: { padding: "5px 11px", borderRadius: 3, cursor: "pointer", fontSize: 11, fontWeight: 700, background: T.ink, border: "none", color: "#FFFFFF" } }, "Add"))));
+                secDraft.trim() && React.createElement("button", { onClick: submitDraft, style: { padding: "5px 11px", borderRadius: 3, cursor: "pointer", fontSize: 11, fontWeight: 700, background: T.ink, border: "none", color: "#FFFFFF" } }, "Add"))));
     }
     const canvasWidgets = widgets.filter(w => w.visible);
     const hiddenWidgets = customize ? widgets.filter(w => !w.visible) : [];
