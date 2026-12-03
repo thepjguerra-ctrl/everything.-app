@@ -352,6 +352,27 @@ const { useState, useEffect, useLayoutEffect, useRef, useCallback } = React;
 // ── localStorage persistence ──────────────────────────────────────────────────
 // ── Storage constants ─────────────────────────────────────────────────────────
 const STORAGE_KEY = "everything-app-v1";
+// Round 14 — one-time "what changed" note for people who were already using
+// the app when Must Happen became Reminders. Read once at boot, before anything
+// saves: someone with saved data sees the note once; a brand-new user never
+// does (there is nothing to explain to them), so their flag is set right away.
+// The flag is its own device-local key, deliberately outside app state, so it
+// never travels in a backup or through sync.
+const R14_NOTICE_KEY = "everything-notice-reminders-seen";
+const SHOW_R14_NOTICE_AT_BOOT = (() => {
+    try {
+        if (localStorage.getItem(R14_NOTICE_KEY))
+            return false;
+        if (!localStorage.getItem(STORAGE_KEY)) {
+            localStorage.setItem(R14_NOTICE_KEY, "1");
+            return false;
+        }
+        return true;
+    }
+    catch (e) {
+        return false;
+    }
+})();
 const APP_VERSION = 1; // increment this when the data schema changes
 // Own key (separate from STORAGE_KEY) holding when the next backup reminder is
 // due (ms since epoch, as a string). Replaces the old once-a-day Close-the-Day
@@ -434,6 +455,11 @@ function normalizeTask(t) {
         // (weekday word, "YYYY-MM-DD", etc.), pinned to an absolute date so a
         // relative label like "Thursday" doesn't drift once that day passes.
         due: typeof t.due === "string" && t.due ? pinDayLabel(t.due) : null,
+        // Round 14 — monthly repeat (bills). repeatDay keeps the original
+        // day-of-month so a bill due the 31st doesn't drift to the 28th for
+        // good after February.
+        repeat: t.repeat === "monthly" ? "monthly" : null,
+        repeatDay: typeof t.repeatDay === "number" && t.repeatDay >= 1 && t.repeatDay <= 31 ? t.repeatDay : null,
     };
 }
 function normalizeCalEvent(ev) {
@@ -2356,14 +2382,14 @@ let _id = 400;
 const uid = () => ++_id;
 const SECS = [
     { key: "focus", label: "Today's Real Focus", icon: "ti-star" },
-    { key: "doFirst", label: "Must Happen", icon: "ti-flame" },
+    { key: "doFirst", label: "Reminders", icon: "ti-bell" },
     { key: "creative", label: "Making", icon: "ti-palette" },
     { key: "lifeStuff", label: "Life Admin", icon: "ti-home" },
     { key: "people", label: "People", icon: "ti-message" },
     { key: "later", label: "Parked", icon: "ti-archive" },
 ];
 const empty = () => Object.fromEntries(SECS.map(s => [s.key, []]));
-const mk = (t, s, x = {}) => ({ id: uid(), title: t, section: s, done: false, notes: "", priority: "medium", rolledDays: 0, rolledFrom: null, due: null, ...x });
+const mk = (t, s, x = {}) => ({ id: uid(), title: t, section: s, done: false, notes: "", priority: "medium", rolledDays: 0, rolledFrom: null, due: null, repeat: null, repeatDay: null, ...x });
 const DEMO_TEXT = "text mom back, finish the essay, buy groceries, clean the apartment, plan the trip, what if I started running in the mornings";
 const INIT_ROLLING = [];
 function rewrite(raw, sec) {
@@ -2690,6 +2716,93 @@ function isPastEvent(ev) {
     today.setHours(0, 0, 0, 0);
     return dates.every(d => d < today);
 }
+// ── Round 14 helpers: event time order, due-date input, monthly repeat ───────
+// Hour of day (0–24, fractional) from a free-text time label like "4", "5:30",
+// "10:30 to 6" or "2pm". null when there's no time in it. A bare 1–7 with no
+// am/pm is read as afternoon (nobody means 4 in the morning).
+function parseEventHour(label) {
+    if (!label)
+        return null;
+    const m = label.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+    if (!m)
+        return null;
+    let h = parseInt(m[1]);
+    const min = m[2] ? parseInt(m[2]) : 0;
+    const mer = m[3] ? m[3].toLowerCase() : null;
+    if (mer === "pm" && h < 12)
+        h += 12;
+    else if (mer === "am" && h === 12)
+        h = 0;
+    else if (!mer && h >= 1 && h <= 7)
+        h += 12;
+    if (h < 0 || h > 23)
+        return null;
+    return h + min / 60;
+}
+// Earliest first; anything with no time goes after everything that has one.
+// Array.sort is stable, so same-time events keep the order they were added in.
+function cmpEventTime(a, b) {
+    const ha = parseEventHour(a.timeLabel), hb = parseEventHour(b.timeLabel);
+    return (ha === null ? 99 : ha) - (hb === null ? 99 : hb);
+}
+// Day `day` of month `mo` (0-based, may overflow past 11), clamped to that
+// month's length so "the 31st" lands on the 30th/28th where there is no 31st.
+function dateInMonth(y, mo, day) {
+    const last = new Date(y, mo + 1, 0).getDate();
+    return new Date(y, mo, Math.min(day, last));
+}
+// Due-date text → stored label. Adds one thing on top of pinDayLabel: a bare
+// day of the month ("9", "9th", "the 9th") means the next time that day comes
+// up — this month if it hasn't passed, otherwise next month.
+function parseDueInput(str) {
+    const t = (str || "").trim();
+    if (!t)
+        return null;
+    const m = t.toLowerCase().match(/^(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?$/);
+    if (m) {
+        const day = parseInt(m[1]);
+        if (day >= 1 && day <= 31) {
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+            const mo = today.getMonth() + (day < today.getDate() ? 1 : 0);
+            return toISODate(dateInMonth(today.getFullYear(), mo, day));
+        }
+    }
+    return pinDayLabel(t);
+}
+// Next due date for a monthly reminder: one month on from its current due date,
+// and further if that's still in the past (a bill ticked off months late lands
+// on its next real date, not a stale one). null if `due` isn't a single date.
+function nextMonthlyDue(due, repeatDay) {
+    const dates = resolveToDate(due);
+    if (dates.length !== 1)
+        return null;
+    const cur = dates[0];
+    const day = repeatDay || cur.getDate();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    let mo = cur.getMonth() + 1;
+    let next = dateInMonth(cur.getFullYear(), mo, day);
+    for (let i = 0; next < today && i < 240; i++) {
+        mo += 1;
+        next = dateInMonth(cur.getFullYear(), mo, day);
+    }
+    return toISODate(next);
+}
+// Compact date for the Reminders rows ("Wed, Dec 9"); anything that isn't a
+// single pinned date falls back to the normal label.
+function shortDueLabel(due) {
+    const m = (due || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m)
+        return formatDateLabel(due);
+    return new Date(parseInt(m[1]), parseInt(m[2]) - 1, parseInt(m[3])).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+}
+// Sort key for Reminders: soonest due first (overdue is naturally at the top),
+// undated last.
+function dueSortValue(t) {
+    const d = t && t.due ? resolveToDate(t.due) : [];
+    return d.length ? d[0].getTime() : Infinity;
+}
 // Words after which an ACTION verb is a CONTINUATION of the thought already in
 // progress, not the start of a new item. Without this guard the splitter broke
 // run-on conversational notes at every action word — "…need to make…" and "…so
@@ -3003,7 +3116,7 @@ function parseCaptureEntries(entries, routeToProjectFn) {
 }
 // ── Widget & preset config ────────────────────────────────────────────────────
 const WM = {
-    doFirst: { label: "Must Happen", icon: "ti-flame" },
+    doFirst: { label: "Reminders", icon: "ti-bell" },
     creative: { label: "Making", icon: "ti-palette" },
     lifeStuff: { label: "Life Admin", icon: "ti-home" },
     people: { label: "People", icon: "ti-message" },
@@ -3364,18 +3477,26 @@ function Checkbox({ done, onToggle }) {
     const dim = isMobile ? 28 : 16;
     return React.createElement("button", { onClick: onToggle, "aria-label": "toggle", style: { width: dim, height: dim, borderRadius: 2, flexShrink: 0, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", border: done ? `1.5px solid ${T.ink}` : `1.5px solid ${T.ink3}`, background: done ? T.ink : "transparent", transition: "all .12s" } }, done && React.createElement("i", { className: "ti ti-check", style: { fontSize: isMobile ? 15 : 9, color: "#FFFFFF" }, "aria-hidden": true }));
 }
-function TaskRow({ task, onToggle, onEdit }) {
+function TaskRow({ task, onToggle, onEdit, leadDue }) {
     const isMobile = useIsMobile();
     // Overdue = has a due date, isn't done, and that date (or every date in a
     // pinned range) is strictly in the past \u2014 same "past" definition used for
     // calendar events (isPastEvent), just against `due` instead of `dayLabel`.
     const overdue = !task.done && task.due && isPastEvent({ dayLabel: task.due });
+    // Round 14 — Reminders lead with the date (leadDue); every other section
+    // keeps it as a chip after the title. A monthly reminder gets a repeat mark.
+    const dueChipEl = task.due && !task.done && React.createElement("span", { style: { fontSize: 9.5, color: overdue ? "#fff" : T.ink3, background: overdue ? T.red : T.panelAlt, padding: "1px 6px", borderRadius: 2, marginLeft: leadDue ? 0 : 5, marginRight: leadDue ? 7 : 0, fontWeight: 700, whiteSpace: "nowrap" } },
+        (overdue ? "Overdue: " : "Due ") + (leadDue ? shortDueLabel(task.due) : formatDateLabel(task.due)),
+        task.repeat === "monthly" && React.createElement("i", { className: "ti ti-repeat", title: "Repeats monthly", style: { fontSize: 10, marginLeft: 4, verticalAlign: "-1px" }, "aria-hidden": true }));
+    // On a phone the leading date gets its own line so the title isn't squeezed.
+    const dueChip = dueChipEl && leadDue && isMobile ? React.createElement("div", { style: { marginBottom: 3 } }, dueChipEl) : dueChipEl;
     return React.createElement("div", { className: "ev-row", style: { display: "flex", alignItems: "center", gap: 9, padding: "7px 0", borderBottom: `1px dashed ${T.lineSoft}` } },
         React.createElement(Checkbox, { done: task.done, onToggle: () => onToggle(task.id) }),
         React.createElement("span", { style: { flex: 1, fontSize: 13, lineHeight: 1.4, color: task.done ? T.ink3 : T.ink, textDecoration: task.done ? "line-through" : "none", minWidth: 0 } },
+            leadDue && dueChip,
             task.title,
             task.rolledFrom && !task.done && React.createElement("span", { style: { fontSize: 9.5, color: T.red, marginLeft: 5, fontWeight: 600 } }, "\u21A9 rolled"),
-            task.due && !task.done && React.createElement("span", { style: { fontSize: 9.5, color: overdue ? "#fff" : T.ink3, background: overdue ? T.red : T.panelAlt, padding: "1px 6px", borderRadius: 2, marginLeft: 5, fontWeight: 700, whiteSpace: "nowrap" } }, (overdue ? "Overdue: " : "Due ") + formatDateLabel(task.due)),
+            !leadDue && dueChip,
             task.notes && !task.done && React.createElement("div", { style: { fontSize: 11, color: T.ink3, marginTop: 2, lineHeight: 1.4 } }, task.notes)),
         !task.done && React.createElement("span", { style: { fontSize: 9, padding: "2px 6px", borderRadius: 2, flexShrink: 0, fontWeight: 700, ...priChip(task.priority) } }, task.priority),
         React.createElement("button", { onClick: () => onEdit(task), className: "ev-handle", style: C.iBtn(isMobile) },
@@ -3386,6 +3507,11 @@ function TaskModal({ task, onSave, onDelete, onClose }) {
     const isMobile = useIsMobile();
     const [title, setTitle] = useState(task.title), [section, setSection] = useState(task.section), [notes, setNotes] = useState(task.notes || ""), [priority, setPriority] = useState(task.priority || "medium");
     const [due, setDue] = useState(task.due || "");
+    // Round 14 — "the 9th" style input + monthly repeat for bills.
+    const [repeat, setRepeat] = useState(task.repeat === "monthly");
+    const duePinned = due.trim() ? parseDueInput(due.trim()) : null;
+    const dueDates = duePinned ? resolveToDate(duePinned) : [];
+    const canRepeat = dueDates.length === 1;
     const notesMic = useDictation(notes, setNotes);
     return React.createElement("div", { onClick: onClose, style: { position: "absolute", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 } },
         React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: 360, background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
@@ -3401,14 +3527,17 @@ function TaskModal({ task, onSave, onDelete, onClose }) {
             React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 } }, SECS.map(s => React.createElement("button", { key: s.key, onClick: () => setSection(s.key), style: { ...C.pill(section === s.key, isMobile), fontSize: 10.5 } }, s.label))),
             React.createElement("span", { style: C.lbl }, "Due (optional)"),
             React.createElement("div", { style: { marginBottom: 4 } },
-                React.createElement("input", { value: due, onChange: e => setDue(e.target.value), placeholder: "e.g. Thursday, 2026-08-20", style: { width: "100%", fontSize: 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box" } })),
-            due.trim() && formatDateLabel(pinDayLabel(due.trim())) !== due.trim() && React.createElement("div", { style: { fontSize: 10.5, color: T.ink3, marginBottom: 10, paddingLeft: 2 } }, formatDateLabel(pinDayLabel(due.trim()))),
-            (!due.trim() || formatDateLabel(pinDayLabel(due.trim())) === due.trim()) && React.createElement("div", { style: { marginBottom: 8 } }),
+                React.createElement("input", { value: due, onChange: e => setDue(e.target.value), placeholder: "e.g. Thursday, the 9th, 2026-08-20", style: { width: "100%", fontSize: 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box" } })),
+            due.trim() && formatDateLabel(duePinned) !== due.trim() && React.createElement("div", { style: { fontSize: 10.5, color: T.ink3, marginBottom: 10, paddingLeft: 2 } }, formatDateLabel(duePinned)),
+            (!due.trim() || formatDateLabel(duePinned) === due.trim()) && React.createElement("div", { style: { marginBottom: 8 } }),
+            canRepeat && React.createElement("button", { type: "button", onClick: () => setRepeat(r => !r), title: "For bills and anything else due the same day every month", style: { display: "inline-flex", alignItems: "center", gap: 5, marginBottom: 12, padding: isMobile ? "8px 12px" : "4px 10px", borderRadius: 3, cursor: "pointer", fontSize: 10.5, fontWeight: 700, background: repeat ? T.ink : "transparent", color: repeat ? "#FFFFFF" : T.ink2, border: `1.5px solid ${repeat ? T.ink : T.lineSoft}` } },
+                React.createElement("i", { className: "ti ti-repeat", style: { fontSize: 12 }, "aria-hidden": true }),
+                repeat ? "Repeats monthly" : "Repeat monthly"),
             React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 14 } },
-                React.createElement("textarea", { value: notes, onChange: e => setNotes(e.target.value), placeholder: "Note (optional)", rows: 2, style: { flex: 1, minWidth: 0, fontSize: 12, padding: "8px 10px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink2, resize: "none", outline: "none" } }),
+                React.createElement("textarea", { value: notes, onChange: e => setNotes(e.target.value), placeholder: "Note (optional)", rows: 4, style: { flex: 1, minWidth: 0, fontSize: 12, padding: "8px 10px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink2, resize: "none", outline: "none" } }),
                 notesMic.supported && React.createElement(MicBtn, { listening: notesMic.listening, onToggle: notesMic.toggle, small: true, style: { alignSelf: "flex-start" } })),
             React.createElement("div", { style: { display: "flex", gap: 8 } },
-                React.createElement("button", { onClick: () => onSave({ ...task, title, section, notes, priority, due: due.trim() ? pinDayLabel(due.trim()) : null }), style: C.btnPrimary }, "Save"),
+                React.createElement("button", { onClick: () => onSave({ ...task, title, section, notes, priority, due: due.trim() ? duePinned : null, repeat: repeat && canRepeat ? "monthly" : null, repeatDay: repeat && canRepeat ? (task.repeat === "monthly" && task.repeatDay && task.due === duePinned ? task.repeatDay : dueDates[0].getDate()) : null }), style: C.btnPrimary }, "Save"),
                 React.createElement("button", { onClick: () => onDelete(task.id), style: C.btnDanger },
                     React.createElement("i", { className: "ti ti-trash", style: { fontSize: 14 }, "aria-hidden": true })))));
 }
@@ -3877,8 +4006,10 @@ function ProjectEditModal({ project, onSave, onClose }) {
     const [name, setName] = useState(project.name || "");
     const [desc, setDesc] = useState(project.desc || "");
     const descMic = useDictation(desc, setDesc);
-    return (React.createElement("div", { onClick: onClose, style: { position: "absolute", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 } },
-        React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: 420, background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
+    // Round 14: fixed + top-aligned on phones so the taller writing area and its
+    // Save button stay on screen wherever the page behind is scrolled to.
+    return (React.createElement("div", { onClick: onClose, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: isMobile ? "flex-start" : "center", justifyContent: "center", zIndex: 80, padding: isMobile ? "4vh 0 0" : 0, boxSizing: "border-box" } },
+        React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: isMobile ? "94%" : "min(640px, 92%)", maxHeight: "94%", overflowY: "auto", boxSizing: "border-box", background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
             React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
                 React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 900, fontSize: 18, textTransform: "uppercase", letterSpacing: "0.02em", color: T.ink } }, "Edit Project"),
                 React.createElement("button", { onClick: onClose, style: C.iBtn(isMobile) },
@@ -3887,7 +4018,7 @@ function ProjectEditModal({ project, onSave, onClose }) {
                 React.createElement("input", { autoFocus: true, value: name, onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Enter")
                         onSave({ ...project, name, desc }); }, placeholder: "Project name", style: { width: "100%", fontSize: 16, fontWeight: 700, fontFamily: FONT_CONDENSED, padding: "6px 0 10px", background: "transparent", border: "none", borderBottom: `2px solid ${T.line}`, color: T.ink, outline: "none", textTransform: "uppercase", boxSizing: "border-box" } })),
             React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 16 } },
-                React.createElement("textarea", { value: desc, onChange: e => setDesc(e.target.value), placeholder: "Description (optional)", rows: 3, style: { flex: 1, minWidth: 0, fontSize: 12.5, padding: "8px 10px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, resize: "vertical", outline: "none", boxSizing: "border-box", lineHeight: 1.5 } }),
+                React.createElement("textarea", { value: desc, onChange: e => setDesc(e.target.value), placeholder: "Description (optional)", rows: 8, style: { flex: 1, minWidth: 0, minHeight: isMobile ? "26vh" : "34vh", fontSize: isMobile ? 16 : 14, padding: "12px 14px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, resize: "vertical", outline: "none", boxSizing: "border-box", lineHeight: 1.5 } }),
                 descMic.supported && React.createElement(MicBtn, { listening: descMic.listening, onToggle: descMic.toggle, small: true, style: { alignSelf: "flex-start" } })),
             React.createElement("div", { style: { display: "flex", gap: 8 } },
                 React.createElement("button", { onClick: () => onSave({ ...project, name, desc }), style: C.btnPrimary }, "Save"),
@@ -3900,15 +4031,17 @@ function ProjectItemEditModal({ item, onSave, onClose }) {
     const [text, setText] = useState(item.text || "");
     const textMic = useDictation(text, setText);
     const save = () => { if (text.trim()) onSave(text); };
-    return (React.createElement("div", { onClick: onClose, style: { position: "absolute", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 } },
-        React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: 440, background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
+    // Round 14: fixed + top-aligned on phones so the taller writing area and its
+    // Save button stay on screen wherever the page behind is scrolled to.
+    return (React.createElement("div", { onClick: onClose, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: isMobile ? "flex-start" : "center", justifyContent: "center", zIndex: 80, padding: isMobile ? "4vh 0 0" : 0, boxSizing: "border-box" } },
+        React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: isMobile ? "94%" : "min(720px, 92%)", maxHeight: "94%", overflowY: "auto", boxSizing: "border-box", background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
             React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
                 React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 900, fontSize: 18, textTransform: "uppercase", letterSpacing: "0.02em", color: T.ink } }, "Edit Item"),
                 React.createElement("button", { onClick: onClose, style: C.iBtn(isMobile) },
                     React.createElement("i", { className: "ti ti-x", style: { fontSize: 15 } }))),
             React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 16 } },
                 React.createElement("textarea", { autoFocus: true, value: text, onChange: e => setText(e.target.value), onKeyDown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey))
-                        save(); }, placeholder: "Item text…", rows: 5, style: { flex: 1, minWidth: 0, fontSize: 13, padding: "9px 11px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, resize: "vertical", outline: "none", boxSizing: "border-box", lineHeight: 1.55 } }),
+                        save(); }, placeholder: "Item text…", rows: 10, style: { flex: 1, minWidth: 0, minHeight: isMobile ? "34vh" : "50vh", fontSize: isMobile ? 16 : 15, padding: "14px 16px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, resize: "vertical", outline: "none", boxSizing: "border-box", lineHeight: 1.55 } }),
                 textMic.supported && React.createElement(MicBtn, { listening: textMic.listening, onToggle: textMic.toggle, small: true, style: { alignSelf: "flex-start" } })),
             React.createElement("div", { style: { display: "flex", gap: 8 } },
                 React.createElement("button", { onClick: save, style: C.btnPrimary }, "Save"),
@@ -3927,22 +4060,106 @@ function ConfirmModal({ title, message, confirmLabel, onConfirm, onClose }) {
                 React.createElement("button", { onClick: onClose, style: { padding: "9px 16px", borderRadius: 4, cursor: "pointer", fontSize: 12.5, fontWeight: 700, background: "transparent", color: T.ink, border: `1.5px solid ${T.line}` } }, "Cancel"),
                 React.createElement("button", { onClick: () => { onConfirm(); onClose(); }, style: { padding: "9px 18px", borderRadius: 4, cursor: "pointer", fontSize: 12.5, fontWeight: 800, background: T.red, color: "#FFFFFF", border: "none", letterSpacing: "0.02em" } }, confirmLabel || "Delete")))));
 }
-// ── Image attachment lightbox ─────────────────────────────────────────────────
-// The only attachment kind that needed a real "view" action: audio already has
-// its own <audio controls> player, and PDFs already open via a plain <a
-// target="_blank"> against the data URL (a data: URL PDF opens/renders fine in
-// a new tab — no viewer of our own required). An image just sat there as a
-// small static thumbnail with nothing behind it, so this is that missing click
-// target — full-size, on the same in-app modal visual language as everything
-// else here instead of a bare new-tab image view.
-function ImageLightbox({ attachment, onClose }) {
-    return (React.createElement("div", { onClick: onClose, style: { position: "absolute", inset: 0, background: "rgba(0,0,0,0.82)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 65, padding: "2rem" } },
-        React.createElement("div", { onClick: e => e.stopPropagation(), style: { maxWidth: "min(90vw, 900px)", maxHeight: "90vh", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 } },
-            React.createElement("div", { style: { display: "flex", justifyContent: "flex-end", width: "100%" } },
-                React.createElement("button", { onClick: onClose, title: "Close preview", style: { background: "rgba(255,255,255,0.12)", border: "none", borderRadius: 4, cursor: "pointer", color: "#FFFFFF", padding: "6px 8px", display: "flex" } },
+// ── One-time update note (Round 14) ──────────────────────────────────────────
+// Shown once to existing users after Must Happen was renamed. See
+// SHOW_R14_NOTICE_AT_BOOT for who sees it.
+function RemindersNotice({ onClose }) {
+    const isMobile = useIsMobile();
+    const line = (icon, head, text) => React.createElement("div", { style: { display: "flex", gap: 11, alignItems: "flex-start", marginBottom: 13 } },
+        React.createElement("i", { className: `ti ${icon}`, style: { fontSize: 17, color: T.red, flexShrink: 0, marginTop: 1 }, "aria-hidden": true }),
+        React.createElement("div", { style: { minWidth: 0 } },
+            React.createElement("div", { style: { fontSize: 13, fontWeight: 700, color: T.ink, marginBottom: 2 } }, head),
+            React.createElement("div", { style: { fontSize: 12.5, color: T.ink2, lineHeight: 1.5 } }, text)));
+    return (React.createElement("div", { style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 90, padding: "1rem", boxSizing: "border-box" } },
+        React.createElement("div", { role: "dialog", "aria-label": "What changed", style: { width: isMobile ? "100%" : 420, maxWidth: "100%", maxHeight: "100%", overflowY: "auto", boxSizing: "border-box", background: T.panel, border: `2px solid ${T.line}`, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 28px rgba(0,0,0,0.22)" } },
+            React.createElement("div", { style: { fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.12em", color: T.red, marginBottom: 6 } }, "A quick update"),
+            React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 900, fontSize: 21, textTransform: "uppercase", letterSpacing: "0.02em", color: T.ink, lineHeight: 1.1, marginBottom: 16 } }, "Must Happen is now Reminders."),
+            line("ti-bell", "Nothing was lost.", "Everything you had in Must Happen is still on your Today page, in the same card. It is just called Reminders now."),
+            line("ti-calendar-event", "Give a reminder a due date.", "It sorts by what is due soonest and shows up on that day in your Calendar."),
+            line("ti-repeat", "Bills can repeat monthly.", "Check one off and it moves itself to next month."),
+            React.createElement("button", { autoFocus: true, onClick: onClose, style: { ...C.btnPrimary, width: "100%", marginTop: 6, padding: isMobile ? "13px" : "10px" } }, "Got it"))));
+}
+// ── In-app file preview (Round 14) ───────────────────────────────────────────
+// One viewer for every attached file — a note's attachment or a project file —
+// so nothing has to leave the app for a browser tab just to be looked at.
+// Images, PDFs, audio and video render right here; anything a browser can't
+// draw (Word docs and the like) gets its name and a Download button instead.
+// `attachment` is { name, type, size?, dataUrl } for notes or { name, type,
+// size?, src } (a blob: URL) for project files.
+const VIDEO_EXT_RE = /\.(mp4|mov|m4v)$/i;
+function dataUrlToBlob(dataUrl) {
+    const comma = dataUrl.indexOf(",");
+    const head = dataUrl.slice(0, comma);
+    const mime = (head.match(/^data:([^;,]+)/) || [])[1] || "application/octet-stream";
+    const bin = /;base64/i.test(head) ? atob(dataUrl.slice(comma + 1)) : decodeURIComponent(dataUrl.slice(comma + 1));
+    const bytes = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++)
+        bytes[k] = bin.charCodeAt(k);
+    return new Blob([bytes], { type: mime });
+}
+function FilePreview({ attachment, onClose }) {
+    const isMobile = useIsMobile();
+    const raw = attachment.src || attachment.dataUrl || "";
+    const isVideo = /^video\//i.test(attachment.type || "") || VIDEO_EXT_RE.test(attachment.name || "");
+    const kind = isVideo ? "video" : attachmentKind(attachment);
+    // A PDF saved inline as a data: URL won't reliably draw inside a frame, so
+    // the frame gets a short-lived blob: URL made from the same bytes.
+    const [pdfUrl, setPdfUrl] = useState(null);
+    useEffect(() => {
+        if (kind !== "pdf" || !raw.startsWith("data:"))
+            return;
+        let url = null;
+        try {
+            url = URL.createObjectURL(dataUrlToBlob(raw));
+            setPdfUrl(url);
+        }
+        catch (e) {
+            console.warn("[everything] Couldn't prepare PDF preview", e);
+        }
+        return () => { if (url)
+            URL.revokeObjectURL(url); };
+    }, [raw, kind]);
+    useEffect(() => {
+        const onKey = e => { if (e.key === "Escape")
+            onClose(); };
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [onClose]);
+    const src = kind === "pdf" && raw.startsWith("data:") ? pdfUrl : raw;
+    const barBtn = { display: "inline-flex", alignItems: "center", gap: 6, background: "rgba(255,255,255,0.12)", border: "none", borderRadius: 4, cursor: "pointer", color: "#FFFFFF", padding: isMobile ? "9px 12px" : "6px 10px", fontSize: 11.5, fontWeight: 700, textDecoration: "none", flexShrink: 0 };
+    const card = { background: T.panel, borderRadius: 6, padding: "1.6rem", textAlign: "center", boxShadow: "0 8px 32px rgba(0,0,0,0.4)" };
+    let body;
+    if (kind === "image")
+        body = React.createElement("img", { src: src, alt: attachment.name, style: { maxWidth: "100%", maxHeight: "calc(100vh - 8rem)", objectFit: "contain", borderRadius: 4, boxShadow: "0 8px 32px rgba(0,0,0,0.4)", alignSelf: "center" } });
+    else if (kind === "pdf")
+        body = src
+            ? React.createElement("iframe", { src: src, title: attachment.name, style: { width: "100%", height: "calc(100vh - 8rem)", border: "none", borderRadius: 4, background: "#FFFFFF", boxShadow: "0 8px 32px rgba(0,0,0,0.4)" } })
+            : React.createElement("div", { style: { ...card, fontSize: 12, color: T.ink3 } }, "Opening\u2026");
+    else if (kind === "video")
+        body = React.createElement("video", { src: src, controls: true, playsInline: true, style: { maxWidth: "100%", maxHeight: "calc(100vh - 8rem)", borderRadius: 4, background: "#000", alignSelf: "center" } });
+    else if (kind === "audio")
+        body = React.createElement("div", { style: card },
+            React.createElement("i", { className: "ti ti-music", style: { fontSize: 30, color: T.ink2, display: "block", marginBottom: 12 }, "aria-hidden": true }),
+            React.createElement("audio", { src: src, controls: true, style: { width: "100%", minWidth: isMobile ? 0 : 360 } }));
+    else
+        body = React.createElement("div", { style: card },
+            React.createElement("i", { className: "ti ti-file", style: { fontSize: 30, color: T.ink2, display: "block", marginBottom: 10 }, "aria-hidden": true }),
+            React.createElement("div", { style: { fontSize: 13, fontWeight: 600, color: T.ink, marginBottom: 4 } }, "No preview for this kind of file."),
+            React.createElement("div", { style: { fontSize: 12, color: T.ink3 } }, "Use Download to open it in its own app."));
+    // position: fixed (not the absolute the edit modals use) so the viewer is
+    // centred on the screen itself however far the page behind it has scrolled.
+    return (React.createElement("div", { onClick: onClose, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.82)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 400, padding: isMobile ? "0.75rem" : "2rem", boxSizing: "border-box" } },
+        React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: kind === "pdf" ? "100%" : "auto", maxWidth: "min(100%, 960px)", maxHeight: "100%", display: "flex", flexDirection: "column", gap: 10, minWidth: 0 } },
+            React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, width: "100%", minWidth: 0 } },
+                React.createElement("div", { style: { flex: 1, minWidth: 0, fontSize: 12, color: "rgba(255,255,255,0.85)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+                    attachment.name,
+                    typeof attachment.size === "number" && attachment.size > 0 ? ` \u00B7 ${formatFileSize(attachment.size)}` : ""),
+                raw && React.createElement("a", { href: raw, download: attachment.name || "file", title: "Download", style: barBtn },
+                    React.createElement("i", { className: "ti ti-download", style: { fontSize: 14 }, "aria-hidden": true }),
+                    !isMobile && "Download"),
+                React.createElement("button", { onClick: onClose, title: "Close preview", style: barBtn },
                     React.createElement("i", { className: "ti ti-x", style: { fontSize: 16 } }))),
-            React.createElement("img", { src: attachment.dataUrl, alt: attachment.name, style: { maxWidth: "100%", maxHeight: "calc(90vh - 50px)", objectFit: "contain", borderRadius: 4, boxShadow: "0 8px 32px rgba(0,0,0,0.4)" } }),
-            React.createElement("div", { style: { fontSize: 12, color: "rgba(255,255,255,0.75)" } }, attachment.name))));
+            body)));
 }
 // ── Guided tour — live spotlight walkthrough of the real app (Round 9, item 9
 //    addendum) ────────────────────────────────────────────────────────────────
@@ -4517,6 +4734,15 @@ function App() {
     const [noteAttaching, setNoteAttaching] = useState(false); // true while a picked file is being read/encoded
     const [noteAttachError, setNoteAttachError] = useState(null); // user-facing message when a file is rejected or won't fit in storage
     const [lightboxAttachment, setLightboxAttachment] = useState(null); // image attachment currently shown full-size in ImageLightbox, or null
+    // Round 14 — one-time note that Must Happen became Reminders (existing users only).
+    const [showR14Notice, setShowR14Notice] = useState(SHOW_R14_NOTICE_AT_BOOT);
+    function dismissR14Notice() {
+        try {
+            localStorage.setItem(R14_NOTICE_KEY, "1");
+        }
+        catch (e) { }
+        setShowR14Notice(false);
+    }
     const noteAttachInputRef = useRef(null);
     // Notes editor pane — no max height, no inner scrollbar. The textarea
     // grows to exactly fit whatever's written so nothing is ever cut off or
@@ -4753,17 +4979,17 @@ function App() {
     const todayStr = new Date().toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
     // ── Manual add/edit helpers ───────────────────────────────────────────────
     // Add a new task directly to a Today section
-    function addTaskToSection(section, title) {
+    function addTaskToSection(section, title, extra) {
         const t = title.trim();
         if (!t)
             return;
         setPlan(prev => {
             const n = empty();
             SECS.forEach(s => { n[s.key] = [...prev[s.key]]; });
-            n[section] = [...n[section], mk(t, section)];
+            n[section] = [...n[section], mk(t, section, extra && typeof extra === "object" ? extra : {})];
             return n;
         });
-        setTaskDraftInput(prev => ({ ...prev, [section]: "" }));
+        setTaskDraftInput(prev => ({ ...prev, [section]: "", [section + "__due"]: "", [section + "__rep"]: false }));
     }
     // Idea edit/delete from modal
     function saveIdeaEdit(updated) {
@@ -5016,7 +5242,25 @@ function App() {
         setCalDraftTime("");
         setAddingCalEvent(false);
     }
-    function toggleTask(id) { setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].map(t => t.id === id ? { ...t, done: !t.done } : t); }); return n; }); }
+    function toggleTask(id) {
+        // Round 14 — a monthly reminder (a bill) never gets crossed off for good:
+        // ticking it files a finished copy under today's completed list and moves
+        // the reminder itself on to next month's date.
+        const cur = SECS.flatMap(s => plan[s.key] || []).find(t => t.id === id);
+        const nextDue = cur && !cur.done && cur.repeat === "monthly" ? nextMonthlyDue(cur.due, cur.repeatDay) : null;
+        if (nextDue) {
+            const todayIso = toISODate(new Date());
+            const stale = !!completedDate && completedDate !== todayIso;
+            if (stale)
+                fileCompletedIntoLog(completedToday, completedDate);
+            setCompletedToday(prev => [...(stale ? [] : prev), { ...cur, id: uid(), done: true, repeat: null, repeatDay: null }]);
+            setCompletedDate(todayIso);
+            const keepDay = cur.repeatDay || (resolveToDate(cur.due)[0] || new Date()).getDate();
+            setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].map(t => t.id === id ? { ...t, due: nextDue, repeatDay: keepDay } : t); }); return n; });
+            return;
+        }
+        setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].map(t => t.id === id ? { ...t, done: !t.done } : t); }); return n; });
+    }
     function saveTask(u) { setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].filter(t => t.id !== u.id); }); n[u.section] = [...n[u.section], u]; return n; }); setModal(null); }
     function deleteTask(id) { setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].filter(t => t.id !== id); }); return n; }); setModal(null); }
     // Round 12 — no more Close the Day. The day just stays open; "Clear done"
@@ -5128,7 +5372,7 @@ function App() {
                 .filter(({ dates }) => dates.some(d => { const diff = (d - nowDate) / 86400000; return diff >= 0 && diff <= 7; }))
                 .flatMap(({ ev, dates }) => dates.filter(d => { const diff = (d - nowDate) / 86400000; return diff >= 0 && diff <= 7; })
                 .map(d => ({ ev, date: d, diff: Math.round((d - nowDate) / 86400000) })))
-                .sort((a, b) => a.date - b.date)
+                .sort((a, b) => (a.date - b.date) || cmpEventTime(a.ev, b.ev))
                 .slice(0, 6);
             const unplacedStrip = calendarEvents.filter(ev => resolveToDate(ev.dayLabel).length === 0).slice(0, 2);
             const hasSchedule = stripItems.length > 0 || unplacedStrip.length > 0;
@@ -5176,10 +5420,17 @@ function App() {
                 })),
                 viewLink));
         }
-        const tasks = [...(plan[key] || [])].sort((a, b) => a.done !== b.done ? (a.done ? 1 : -1) : byPriority(a, b));
+        // Round 14 — Reminders (the old Must Happen card, same "doFirst" key so
+        // nothing saved has to move): sorted by soonest due instead of priority,
+        // with a date field and a Monthly toggle on the add row.
+        const isReminders = key === "doFirst";
+        const tasks = [...(plan[key] || [])].sort((a, b) => a.done !== b.done ? (a.done ? 1 : -1) : isReminders ? ((dueSortValue(a) - dueSortValue(b)) || byPriority(a, b)) : byPriority(a, b));
+        const dueDraft = isReminders ? (taskDraftInput[key + "__due"] || "") : "";
+        const repDraft = isReminders && !!taskDraftInput[key + "__rep"];
+        const secExtra = isReminders && /^\d{4}-\d{2}-\d{2}$/.test(dueDraft) ? { due: dueDraft, repeat: repDraft ? "monthly" : null, repeatDay: repDraft ? parseInt(dueDraft.slice(8, 10)) : null } : undefined;
         const EMPTY_MSG = {
             focus: "No focus set yet. Add one below.",
-            doFirst: "Nothing must happen yet.",
+            doFirst: "No reminders yet. Add one with a due date below.",
             creative: "No making work yet.",
             lifeStuff: "Life admin is clear.",
             people: "No one to reach out to.",
@@ -5187,16 +5438,20 @@ function App() {
         };
         const secDraft = taskDraftInput[key] || "";
         const setSecDraft = v => setTaskDraftInput(p => ({ ...p, [key]: v }));
-        const placeholder = key === "focus" ? "Add focus item…" : "Add task…";
+        const placeholder = key === "focus" ? "Add focus item…" : isReminders ? "Add a reminder…" : "Add task…";
         return (React.createElement(React.Fragment, null,
             tasks.length === 0 && React.createElement("div", { style: { fontSize: 11, color: T.ink3, padding: "4px 0 6px" } }, EMPTY_MSG[key] || "Nothing here."),
-            tasks.map(t => React.createElement(TaskRow, { key: t.id, task: t, onToggle: toggleTask, onEdit: setModal })),
-            React.createElement("div", { style: { display: "flex", gap: 6, marginTop: tasks.length > 0 ? 8 : 2 } },
+            tasks.map(t => React.createElement(TaskRow, { key: t.id, task: t, onToggle: toggleTask, onEdit: setModal, leadDue: isReminders })),
+            React.createElement("div", { style: { display: "flex", gap: 6, marginTop: tasks.length > 0 ? 8 : 2, flexWrap: isReminders ? "wrap" : "nowrap", alignItems: "center" } },
                 React.createElement("input", { value: secDraft, onChange: e => setTaskDraftInput(p => ({ ...p, [key]: e.target.value })), onKeyDown: e => { if (e.key === "Enter") {
                         e.preventDefault();
-                        addTaskToSection(key, secDraft);
-                    } }, placeholder: placeholder, style: { flex: 1, fontSize: 12, padding: "5px 9px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none" } }),
-                secDraft.trim() && React.createElement("button", { onClick: () => addTaskToSection(key, secDraft), style: { padding: "5px 11px", borderRadius: 3, cursor: "pointer", fontSize: 11, fontWeight: 700, background: T.ink, border: "none", color: "#FFFFFF" } }, "Add"))));
+                        addTaskToSection(key, secDraft, secExtra);
+                    } }, placeholder: placeholder, style: { flex: isReminders && isMobile ? "1 1 100%" : 1, minWidth: 0, fontSize: 12, padding: "5px 9px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none" } }),
+                isReminders && React.createElement("input", { type: "date", value: dueDraft, onChange: e => setTaskDraftInput(p => ({ ...p, [key + "__due"]: e.target.value })), title: "Due date", "aria-label": "Due date", style: { flexShrink: 0, width: isMobile ? 150 : 128, fontSize: isMobile ? 16 : 11.5, padding: "4px 6px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: dueDraft ? T.ink : T.ink3, outline: "none", fontFamily: "inherit", boxSizing: "border-box" } }),
+                isReminders && dueDraft && React.createElement("button", { type: "button", onClick: () => setTaskDraftInput(p => ({ ...p, [key + "__rep"]: !p[key + "__rep"] })), title: "Repeat every month (bills)", style: { flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4, padding: isMobile ? "8px 10px" : "4px 8px", borderRadius: 3, cursor: "pointer", fontSize: 10.5, fontWeight: 700, background: repDraft ? T.ink : "transparent", color: repDraft ? "#FFFFFF" : T.ink3, border: `1.5px solid ${repDraft ? T.ink : T.lineSoft}` } },
+                    React.createElement("i", { className: "ti ti-repeat", style: { fontSize: 12 }, "aria-hidden": true }),
+                    "Monthly"),
+                secDraft.trim() && React.createElement("button", { onClick: () => addTaskToSection(key, secDraft, secExtra), style: { padding: "5px 11px", borderRadius: 3, cursor: "pointer", fontSize: 11, fontWeight: 700, background: T.ink, border: "none", color: "#FFFFFF" } }, "Add"))));
     }
     const canvasWidgets = widgets.filter(w => w.visible);
     const hiddenWidgets = customize ? widgets.filter(w => !w.visible) : [];
@@ -5211,7 +5466,7 @@ function App() {
             .filter(({ dates }) => dates.some(d => { const diff = (d - nowDate) / 86400000; return diff >= 0 && diff <= 7; }))
             .flatMap(({ ev, dates }) => dates.filter(d => { const diff = (d - nowDate) / 86400000; return diff >= 0 && diff <= 7; })
             .map(d => ({ ev, date: d, diff: Math.round((d - nowDate) / 86400000) })))
-            .sort((a, b) => a.date - b.date)
+            .sort((a, b) => (a.date - b.date) || cmpEventTime(a.ev, b.ev))
             .slice(0, 6);
         const unplacedStrip = calendarEvents.filter(ev => resolveToDate(ev.dayLabel).length === 0).slice(0, 2);
         const hasSchedule = stripItems.length > 0 || unplacedStrip.length > 0;
@@ -5302,7 +5557,7 @@ function App() {
                     // column, so it collapses to one and every card (half or full)
                     // just stacks in order — same pattern as the Notes list/editor
                     // stacking, rather than clipping the right column off-screen.
-                    : React.createElement("div", { style: { display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 10, marginBottom: 10 } }, canvasWidgets.map(w => React.createElement(WidgetCard, { key: w.key, w: w, customize: customize, onHide: hideW, onToggleSize: toggleSize, onDragStart: setDragKey, onDragOver: setDragOver, onDrop: handleDrop, onDragEnd: () => { setDragKey(null); setDragOver(null); }, isTarget: dragOver === w.key }, renderContent(w.key)))),
+                    : React.createElement("div", { style: { display: "grid", gridTemplateColumns: isMobile ? "minmax(0, 1fr)" : "1fr 1fr", gap: 10, marginBottom: 10 } }, canvasWidgets.map(w => React.createElement(WidgetCard, { key: w.key, w: w, customize: customize, onHide: hideW, onToggleSize: toggleSize, onDragStart: setDragKey, onDragOver: setDragOver, onDrop: handleDrop, onDragEnd: () => { setDragKey(null); setDragOver(null); }, isTarget: dragOver === w.key }, renderContent(w.key)))),
                 customize && hiddenWidgets.length > 0 && React.createElement("div", { style: { marginBottom: 10, padding: "12px 14px", background: T.panelAlt, border: `1.5px dashed ${T.lineSoft}`, borderRadius: 4 } },
                     React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 10, textTransform: "uppercase", letterSpacing: "0.1em", color: T.ink3, marginBottom: 8 } }, "Hidden cards (tap to restore)"),
                     React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6 } }, hiddenWidgets.map(w => React.createElement("button", { key: w.key, onClick: () => showW(w.key), style: { display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 10px", borderRadius: 3, border: `1.5px solid ${T.lineSoft}`, background: T.panel, cursor: "pointer", fontSize: 11, fontWeight: 600, color: T.ink2 } },
@@ -5343,7 +5598,13 @@ function App() {
         })();
         function isSameDay(a,b) { return a.getFullYear()===b.getFullYear() && a.getMonth()===b.getMonth() && a.getDate()===b.getDate(); }
         // ── event resolution ───────────────────────────────────────────────────
-        const resolved = calendarEvents.map(ev => ({ev, dates: resolveToDate(ev.dayLabel)}));
+        // Round 14 — open tasks/reminders with a due date ride along on the
+        // calendar as "DUE" rows. They aren't events: their menu opens the task,
+        // and they never enter calendarEvents (so Archive past, the scheduling
+        // inbox and backups don't see them as events).
+        const dueEvents = SECS.flatMap(s => plan[s.key] || []).filter(t => t.due && !t.done)
+            .map(t => ({ id: `due-${t.id}`, title: t.title, dayLabel: t.due, timeLabel: "", isDue: true, task: t }));
+        const resolved = [...calendarEvents, ...dueEvents].map(ev => ({ev, dates: resolveToDate(ev.dayLabel)}));
         function eventsForDate(date) {
             return resolved.filter(({dates}) => dates.some(d => d.getFullYear()===date.getFullYear() && d.getMonth()===date.getMonth() && d.getDate()===date.getDate())).map(x => x.ev);
         }
@@ -5390,7 +5651,7 @@ function App() {
         const upcoming = resolved
             .flatMap(({ev,dates}) => dates.map(d => ({ev, date:d})))
             .filter(({date}) => { const diff=(date-todayDate)/86400000; return diff>=0 && diff<=3; })
-            .sort((a,b) => a.date-b.date);
+            .sort((a,b) => (a.date-b.date) || cmpEventTime(a.ev,b.ev));
         const unplaced = calendarEvents.filter(ev => resolveToDate(ev.dayLabel).length===0);
 
         // ────────────────────────── sub-views (called inline, no hooks) ────────
@@ -5399,6 +5660,8 @@ function App() {
             const dayEvs = eventsForDate(selectedDate);
             const byBucket = {morning:[], afternoon:[], evening:[], unscheduled:[]};
             dayEvs.forEach(ev => { byBucket[agendaBucket(ev)].push(ev); });
+            // Round 14 — earliest first inside each part of the day, whatever order they were added in.
+            Object.keys(byBucket).forEach(k => { byBucket[k].sort(cmpEventTime); });
             const BUCKETS = [
                 {key:"morning",    label:"Morning",           icon:"ti-sun",          sub:"Before noon"},
                 {key:"afternoon",  label:"Afternoon",         icon:"ti-sun-high",     sub:"12 – 6 PM"},
@@ -5429,9 +5692,12 @@ function App() {
                                 },
                                     ev.timeLabel
                                         ? React.createElement("span", {style:{fontSize:10.5,fontWeight:700,color:T.red,flexShrink:0,minWidth:52,fontFamily:FONT_CONDENSED,letterSpacing:"0.03em"}}, ev.timeLabel)
-                                        : React.createElement("span", {style:{fontSize:10,color:T.ink3,flexShrink:0,minWidth:52,fontStyle:"italic"}}, "All day"),
+                                        : ev.isDue
+                                            ? React.createElement("span", {style:{flexShrink:0,minWidth:52}}, React.createElement("span", {style:{fontSize:9,fontWeight:700,color:"#fff",background:T.red,padding:"2px 6px",borderRadius:2,letterSpacing:"0.08em",fontFamily:FONT_CONDENSED}}, "DUE"))
+                                            : React.createElement("span", {style:{fontSize:10,color:T.ink3,flexShrink:0,minWidth:52,fontStyle:"italic"}}, "All day"),
+                                    ev.isDue && React.createElement(Checkbox, {done:false, onToggle:()=>toggleTask(ev.task.id)}),
                                     React.createElement("span", {style:{flex:1,fontSize:13,fontWeight:500,color:T.ink,lineHeight:1.35}}, ev.title),
-                                    React.createElement("button", {onClick:()=>setCalModal(ev), style:C.iBtn(isMobile)},
+                                    React.createElement("button", {onClick:()=>ev.isDue?setModal(ev.task):setCalModal(ev), style:C.iBtn(isMobile)},
                                         React.createElement("i", {className:"ti ti-dots", style:{fontSize:13}}))
                                 ))
                             )
@@ -5453,7 +5719,7 @@ function App() {
                     const isSel = isSameDay(d, selectedDate);
                     const dayEvs = eventsForDate(d).slice().sort((a,b) => {
                         const ha = parseHour(a.timeLabel), hb = parseHour(b.timeLabel);
-                        return (ha === null ? -1 : ha) - (hb === null ? -1 : hb);
+                        return (ha === null ? 99 : ha) - (hb === null ? 99 : hb);
                     });
                     const isoStr = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
                     return React.createElement("div", {
@@ -5470,12 +5736,14 @@ function App() {
                                 ? React.createElement("div", {style:{fontSize:11,color:T.ink3,fontStyle:"italic",opacity:0.55}}, "Free")
                                 : dayEvs.map(ev => React.createElement("div", {
                                     key:ev.id,
-                                    onClick:e=>{e.stopPropagation();setCalModal(ev);},
+                                    onClick:e=>{e.stopPropagation();if(ev.isDue)setModal(ev.task);else setCalModal(ev);},
                                     style:{display:"flex",alignItems:"baseline",gap:10,padding:"5px 8px",borderRadius:3,background:isT?"rgba(224,48,48,0.06)":T.panelAlt,cursor:"pointer",minWidth:0}
                                 },
                                     ev.timeLabel
                                         ? React.createElement("span", {style:{fontSize:11,fontWeight:700,color:T.red,flexShrink:0,minWidth:58,fontFamily:FONT_CONDENSED,letterSpacing:"0.03em"}}, ev.timeLabel)
-                                        : React.createElement("span", {style:{fontSize:10,color:T.ink3,flexShrink:0,minWidth:58,fontStyle:"italic"}}, "All day"),
+                                        : ev.isDue
+                                            ? React.createElement("span", {style:{flexShrink:0,minWidth:58}}, React.createElement("span", {style:{fontSize:9,fontWeight:700,color:"#fff",background:T.red,padding:"2px 6px",borderRadius:2,letterSpacing:"0.08em",fontFamily:FONT_CONDENSED}}, "DUE"))
+                                            : React.createElement("span", {style:{fontSize:10,color:T.ink3,flexShrink:0,minWidth:58,fontStyle:"italic"}}, "All day"),
                                     React.createElement("span", {style:{flex:1,minWidth:0,fontSize:12.5,fontWeight:500,color:T.ink,lineHeight:1.35,wordBreak:"break-word"}}, ev.title)
                                 ))
                         )
@@ -5561,10 +5829,11 @@ function App() {
                         return React.createElement("div",{key:ev.id+i,style:{display:"flex",gap:7,alignItems:"flex-start",padding:"6px 0",borderBottom:i<upcoming.length-1?`1px solid ${T.lineSoft}`:"none"}},
                             React.createElement("div",{style:{flexShrink:0,minWidth:50}},
                                 React.createElement("div",{style:{fontSize:9,fontWeight:700,textTransform:"uppercase",color:isT?T.red:T.ink3,letterSpacing:"0.04em"}},dayStr),
-                                ev.timeLabel && React.createElement("div",{style:{fontSize:9,color:T.ink3}},ev.timeLabel)
+                                ev.timeLabel && React.createElement("div",{style:{fontSize:9,color:T.ink3}},ev.timeLabel),
+                                ev.isDue && React.createElement("div",{style:{fontSize:8.5,fontWeight:700,color:T.red,letterSpacing:"0.08em"}},"DUE")
                             ),
                             React.createElement("div",{style:{flex:1,fontSize:11,color:T.ink,lineHeight:1.35,wordBreak:"break-word"}},ev.title),
-                            React.createElement("button",{onClick:()=>setCalModal(ev),style:C.iBtn(isMobile)},React.createElement("i",{className:"ti ti-dots",style:{fontSize:11}}))
+                            React.createElement("button",{onClick:()=>ev.isDue?setModal(ev.task):setCalModal(ev),style:C.iBtn(isMobile)},React.createElement("i",{className:"ti ti-dots",style:{fontSize:11}}))
                         );
                     })
                 ),
@@ -6155,6 +6424,8 @@ function App() {
             const url = isFile ? projFileUrls[f.blobKey] : f.url;
             const missing = loaded && !url;
             const kind = isFile ? attachmentKind(f) : "link";
+            // Round 14 — files open in the in-app viewer (FilePreview), not a browser tab.
+            const openPreview = () => setLightboxAttachment({ name: f.name, type: f.type, size: f.size, src: url });
             const icon = { image: "ti-photo", audio: "ti-music", pdf: "ti-file-type-pdf", file: "ti-file", link: "ti-link" }[kind] || "ti-file";
             const folders = proj.folders || [];
             const meta = isFile
@@ -6163,10 +6434,12 @@ function App() {
             const nameEl = React.createElement("div", { style: { fontSize: 12.5, fontWeight: 600, color: missing ? T.ink3 : T.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, f.name);
             return React.createElement("div", { key: f.id, className: "ev-row", style: { display: "flex", alignItems: "center", gap: 10, padding: "7px 0", borderBottom: isLast ? "none" : `1px dashed ${T.lineSoft}` } },
                 kind === "image" && url
-                    ? React.createElement("img", { src: url, alt: "", style: { width: 34, height: 34, objectFit: "cover", borderRadius: 3, border: T.cardBorder, flexShrink: 0 } })
+                    ? React.createElement("img", { src: url, alt: "", onClick: openPreview, title: "Preview", style: { width: 34, height: 34, objectFit: "cover", borderRadius: 3, border: T.cardBorder, flexShrink: 0, cursor: "pointer" } })
                     : React.createElement("i", { className: `ti ${icon}`, style: { fontSize: 20, width: 34, textAlign: "center", color: missing ? T.lineSoft : T.ink2, flexShrink: 0 }, "aria-hidden": true }),
                 React.createElement("div", { style: { flex: 1, minWidth: 0 } },
-                    url ? React.createElement("a", { href: url, target: "_blank", rel: "noopener noreferrer", title: isFile ? "Open" : f.url, style: { textDecoration: "none", display: "block" } }, nameEl) : nameEl,
+                    url ? (isFile
+                        ? React.createElement("button", { type: "button", onClick: openPreview, title: "Preview", style: { display: "block", width: "100%", minWidth: 0, background: "none", border: "none", padding: 0, margin: 0, cursor: "pointer", textAlign: "left", font: "inherit", color: "inherit" } }, nameEl)
+                        : React.createElement("a", { href: url, target: "_blank", rel: "noopener noreferrer", title: f.url, style: { textDecoration: "none", display: "block" } }, nameEl)) : nameEl,
                     React.createElement("div", { style: { fontSize: 10.5, color: missing ? T.red : T.ink3, marginTop: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, meta)),
                 // Move-to-folder: a visible dropdown on desktop; on a phone a full
                 // dropdown crushes the file name, so it's a folder icon with the
@@ -6933,7 +7206,7 @@ function App() {
             // opens the data URL in a new tab.
             return React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, border: T.cardBorder, borderRadius: 4, padding: 8, marginBottom: 14, background: T.panelAlt } },
                 React.createElement("i", { className: `ti ${kind === "pdf" ? "ti-file-type-pdf" : "ti-file"}`, style: { fontSize: 22, color: T.ink2, flexShrink: 0 }, "aria-hidden": true }),
-                React.createElement("a", { href: att.dataUrl, target: "_blank", rel: "noopener noreferrer", style: { minWidth: 0, flex: 1, textDecoration: "none" } },
+                React.createElement("button", { type: "button", onClick: () => setLightboxAttachment(att), title: "Preview", style: { minWidth: 0, flex: 1, background: "none", border: "none", padding: 0, margin: 0, cursor: "pointer", textAlign: "left", font: "inherit", color: "inherit" } },
                     React.createElement("div", { style: { fontSize: 12, fontWeight: 600, color: T.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, att.name),
                     meta),
                 removeBtn);
@@ -7133,7 +7406,7 @@ function App() {
         // ── NO HOOKS — all state lives in App ──────────────────────────────────
         // Section breakdown helpers (plain consts, no hooks)
         const SEC_ORDER = ["focus", "doFirst", "creative", "lifeStuff", "people", "later"];
-        const SEC_LABELS = { focus: "Focus", doFirst: "Must Happen", creative: "Making", lifeStuff: "Life Admin", people: "People", later: "Parked" };
+        const SEC_LABELS = { focus: "Focus", doFirst: "Reminders", creative: "Making", lifeStuff: "Life Admin", people: "People", later: "Parked" };
         const bySec = {};
         completedToday.forEach(t => { if (t.section)
             bySec[t.section] = (bySec[t.section] || 0) + 1; });
@@ -7381,7 +7654,8 @@ function App() {
             // Reuses ProjectItemEditModal for list items too — same generic {item, onSave, onClose} contract, nothing Project-specific inside it.
             listItemEdit && React.createElement(ProjectItemEditModal, { item: listItemEdit.item, onSave: (text) => saveListItemText(listItemEdit.listId, listItemEdit.item.id, text), onClose: () => setListItemEdit(null) }),
             confirmState && React.createElement(ConfirmModal, { title: confirmState.title, message: confirmState.message, confirmLabel: confirmState.confirmLabel, onConfirm: confirmState.onConfirm, onClose: () => setConfirmState(null) }),
-            lightboxAttachment && React.createElement(ImageLightbox, { attachment: lightboxAttachment, onClose: () => setLightboxAttachment(null) }),
+            showR14Notice && React.createElement(RemindersNotice, { onClose: dismissR14Notice }),
+            lightboxAttachment && React.createElement(FilePreview, { attachment: lightboxAttachment, onClose: () => setLightboxAttachment(null) }),
             tourOpen && React.createElement(GuidedTour, { setTab, onClose: closeTour }),
             moduleTour && !tourOpen && React.createElement(GuidedTour, { key: moduleTour, steps: MODULE_TOURS[moduleTour], setTab, onClose: () => setModuleTour(null), onSkip: skipModuleTour })),
             // "— Night Desk" style caption anchored just under the poster frame —
