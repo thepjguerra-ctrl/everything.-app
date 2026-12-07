@@ -399,6 +399,8 @@ const PRE_IMPORT_SNAPSHOT_MAX_AGE_MS = 5 * 24 * 60 * 60 * 1000; // 5 days
 // Studio signature link shown in the desktop sidebar footer and the mobile
 // "More" sheet footer.
 const STUDIO_URL = "https://itseverythingperiod.com";
+// Release number, shown in Settings (separate from APP_VERSION above, which is the data schema and must not change casually). Small change: bump the second number (2.17). Big change: bump the first (3.0).
+const APP_RELEASE = "2.16";
 // ── Startup quotes ────────────────────────────────────────────────────────────
 // Small inspirational line shown at the top of Today. One is chosen at random on
 // every load, so it changes on each refresh/startup. Each line includes
@@ -3898,6 +3900,7 @@ function SettingsView({ modules, onToggleModule, bottomBarModule, onPickBottomBa
                 "MAKE IT ",
                 React.createElement("span", { style: { color: T.red } }, "YOURS.")),
             React.createElement("div", { style: { fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.12em", color: T.ink3, marginBottom: 10 } }, "MODULES & YOUR DATA."),
+            React.createElement("div", { style: { fontSize: 11, fontWeight: 600, letterSpacing: "0.1em", color: T.ink3, marginBottom: 10 } }, "VERSION V" + APP_RELEASE),
             React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
                 React.createElement("button", { onClick: onReplayTour, style: { display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: T.ink2, background: "none", border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, cursor: "pointer", padding: "5px 10px" } },
                     React.createElement("i", { className: "ti ti-map-pin", style: { fontSize: 12 }, "aria-hidden": true }),

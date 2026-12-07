@@ -1,5 +1,7 @@
 # EVERYTHING.
 
+Version V2.16
+
 A place to keep your day, your thoughts, and your projects in one spot. Plan Today in cards, keep notes and ideas under Thoughts, and give each project its own files, folders, and links.
 
 ## Opening it
