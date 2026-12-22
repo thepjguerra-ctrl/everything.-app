@@ -400,7 +400,7 @@ const PRE_IMPORT_SNAPSHOT_MAX_AGE_MS = 5 * 24 * 60 * 60 * 1000; // 5 days
 // "More" sheet footer.
 const STUDIO_URL = "https://itseverythingperiod.com";
 // Release number, shown in Settings (separate from APP_VERSION above, which is the data schema and must not change casually). Small change: bump the second number (2.17). Big change: bump the first (3.0).
-const APP_RELEASE = "2.17";
+const APP_RELEASE = "2.18";
 // ── Startup quotes ────────────────────────────────────────────────────────────
 // Small inspirational line shown at the top of Today. One is chosen at random on
 // every load, so it changes on each refresh/startup. Each line includes
@@ -466,6 +466,10 @@ function normalizeTask(t) {
         repeatDay: typeof t.repeatDay === "number" && t.repeatDay >= 1 && t.repeatDay <= 31 ? t.repeatDay : null,
         // V2.17 — set once a section has been arranged by hand (see orderTasks).
         ...(t.mo ? { mo: 1 } : {}),
+        // V2.18 — Waiting On. The day you started waiting (ISO). Only present on
+        // items in the Waiting On card; they live in the People section, so a
+        // device still on an older version simply shows them under People.
+        ...(isIsoDate(t.waitSince) ? { waitSince: t.waitSince } : {}),
     };
 }
 function normalizeCalEvent(ev) {
@@ -480,6 +484,9 @@ function normalizeCalEvent(ev) {
         timeLabel: typeof ev.timeLabel === "string" ? ev.timeLabel : "",
         notes: typeof ev.notes === "string" ? ev.notes : "",
         raw: typeof ev.raw === "string" ? ev.raw : "",
+        // V2.18 — optional place ("Dumbo"). Only present when one was typed, so
+        // an event without a location is saved exactly as it always was.
+        ...(typeof ev.location === "string" && ev.location.trim() ? { location: ev.location.trim().slice(0, 120) } : {}),
     };
 }
 function normalizeProjectItem(item) {
@@ -1272,8 +1279,12 @@ function stableStringify(v) {
 function contentKey(item) {
     if (!item || typeof item !== "object")
         return stableStringify(item);
+    // V2.18 — the optional markers added in later versions (an event's place,
+    // a Waiting On start date, the old hand-arranged flag) are left out too, so
+    // importing a backup made before one was added still recognizes the item
+    // as the one already here instead of bringing in a second copy.
     const copy = {};
-    Object.keys(item).forEach(k => { if (k !== "id") copy[k] = item[k]; });
+    Object.keys(item).forEach(k => { if (k !== "id" && k !== "location" && k !== "waitSince" && k !== "mo") copy[k] = item[k]; });
     return stableStringify(copy);
 }
 // Every numeric id anywhere in a state object, including ids nested inside
@@ -3153,6 +3164,9 @@ const WM = {
     creative: { label: "Making", icon: "ti-palette" },
     lifeStuff: { label: "Life Admin", icon: "ti-home" },
     people: { label: "People", icon: "ti-message" },
+    // V2.18 — Waiting On: money or replies owed to you. Not a plan section of
+    // its own; it shows the People items that carry a waitSince date.
+    waiting: { label: "Waiting On", icon: "ti-hourglass" },
     later: { label: "Parked", icon: "ti-archive" },
     schedule: { label: "Upcoming Schedule", icon: "ti-calendar-event" },
     projects: { label: "Active Projects", icon: "ti-folder" },
@@ -3162,18 +3176,11 @@ const WM = {
 };
 const mw = (k, sz, v = true) => ({ key: k, size: sz, visible: v });
 const PRESETS = {
-    // Three day modes — clicking one on Today applies its layout to the canvas
-    // instantly (via applyPreset). Sizes packed so the 2-col grid has no orphaned
-    // half-cards: every run of visible halves is even, full-width widgets get their
-    // own row. Hidden widgets don't affect packing.
-    // Survival Day and Deep Work Day were cut in Round 9 (too close to each
-    // other in practice — both just hid most of the canvas). safePreset()
-    // (above, near the other saved-state guards) still falls back to
-    // "balanced" for anyone with a saved activePreset of "survival"/"deep"
-    // from before the cut.
-    balanced: { label: "Balanced Day", icon: "ti-circle-half-2", ws: [mw("doFirst", "full"), mw("schedule", "half"), mw("creative", "half"), mw("lifeStuff", "half"), mw("people", "half"), mw("projects", "half"), mw("later", "half")] },
-    creative: { label: "Creative Day", icon: "ti-palette", ws: [mw("creative", "full"), mw("doFirst", "half"), mw("schedule", "half"), mw("people", "half"), mw("projects", "half"), mw("later", "full"), mw("lifeStuff", "half", false)] },
-    admin: { label: "Admin Day", icon: "ti-mail", ws: [mw("doFirst", "half"), mw("people", "half"), mw("schedule", "half"), mw("lifeStuff", "half"), mw("projects", "half"), mw("later", "half"), mw("creative", "half", false)] },
+    // V2.18 — the day modes (Balanced / Creative / Admin) were removed: one
+    // layout, arranged with the grid button on Today. "balanced" stays as the
+    // name of that one default so saved layouts and normalizeWidgets keep
+    // working; a saved activePreset of any old mode just falls back to it.
+    balanced: { label: "Balanced Day", icon: "ti-circle-half-2", ws: [mw("doFirst", "full"), mw("schedule", "half"), mw("creative", "half"), mw("lifeStuff", "half"), mw("people", "half"), mw("waiting", "half"), mw("projects", "half"), mw("later", "half")] },
 };
 const EXTRAS = ["schedule", "calendar", "notes", "timer"];
 // ── V3 Sketch / War-Room Palette ──────────────────────────────────────────────
@@ -3302,9 +3309,10 @@ function priChip(p) {
     // are unaffected.
     if (p === "high")
         return { color: T.red, background: "#FFFFFF", border: `1.5px solid ${T.red}`, fontWeight: 700 };
+    // V2.18 — Medium and Low go quiet (no outline) so High is the one that reads.
     if (p === "medium")
-        return { color: T.ink, background: "transparent", border: `1px solid ${T.lineSoft}` };
-    return { color: T.ink3, background: "transparent", border: `1px solid ${T.lineSoft}` };
+        return { color: T.ink2, background: "transparent", border: "1.5px solid transparent" };
+    return { color: T.ink3, background: "transparent", border: "1.5px solid transparent", fontWeight: 600 };
 }
 // ── Voice input (mic) button ──────────────────────────────────────────────────
 // Presentational only — every field wires its own listening state + toggle
@@ -3403,6 +3411,7 @@ function useDictation(value, setValue) {
 // easter egg. Self-contained: owns its own ticking and its own random
 // glitch schedule; nothing else in the app reads or reacts to it.
 function TodayClock() {
+    const isMobile = useIsMobile();
     const [now, setNow] = useState(() => new Date());
     const [glitching, setGlitching] = useState(false);
     useEffect(() => {
@@ -3427,8 +3436,9 @@ function TodayClock() {
     const ampm = h >= 12 ? "PM" : "AM";
     h = h % 12; if (h === 0) h = 12;
     const pad = (n) => String(n).padStart(2, "0");
-    return React.createElement("div", { style: { flexShrink: 0, textAlign: "right", minWidth: 130, paddingTop: 2 } },
-        React.createElement("div", { style: { fontSize: 9, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.12em", color: T.ink3, marginBottom: 2 } }, "Local Time"),
+    return React.createElement("div", { style: { flexShrink: 0, textAlign: isMobile ? "left" : "right", minWidth: 130, paddingTop: 2 } },
+        // V2.18 — today's date sits with the clock, in black, and glitches with it.
+        React.createElement("div", { className: glitching ? "ev-clock-glitching" : "", style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 17, lineHeight: 1.05, textTransform: "uppercase", letterSpacing: "0.05em", color: T.ink, marginBottom: 5, whiteSpace: "nowrap" } }, now.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" })),
         React.createElement("div", { className: glitching ? "ev-clock-glitching" : "", style: { fontFamily: FONT_CONDENSED, fontWeight: 400, fontSize: 30, lineHeight: 0.95, color: T.ink, letterSpacing: "0.01em", fontVariantNumeric: "tabular-nums" } },
             String(h),
             React.createElement("span", { style: { color: T.red } }, ":"),
@@ -3510,41 +3520,44 @@ function Checkbox({ done, onToggle }) {
     const dim = isMobile ? 28 : 16;
     return React.createElement("button", { onClick: onToggle, "aria-label": "toggle", style: { width: dim, height: dim, borderRadius: 2, flexShrink: 0, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", border: done ? `1.5px solid ${T.ink}` : `1.5px solid ${T.ink3}`, background: done ? T.ink : "transparent", transition: "all .12s" } }, done && React.createElement("i", { className: "ti ti-check", style: { fontSize: isMobile ? 15 : 9, color: "#FFFFFF" }, "aria-hidden": true }));
 }
-function TaskRow({ task, onToggle, onEdit, leadDue, drag }) {
+function TaskRow({ task, onToggle, onEdit, leadDue, drag, onPriority, waiting, onFollowUp }) {
     const isMobile = useIsMobile();
     // Overdue = has a due date, isn't done, and that date (or every date in a
     // pinned range) is strictly in the past \u2014 same "past" definition used for
     // calendar events (isPastEvent), just against `due` instead of `dayLabel`.
     const overdue = !task.done && task.due && isPastEvent({ dayLabel: task.due });
-    // Round 14 — Reminders lead with the date (leadDue); every other section
-    // keeps it as a chip after the title. A monthly reminder gets a repeat mark.
-    const dueChipEl = task.due && !task.done && React.createElement("span", { style: { fontSize: 9.5, color: overdue ? "#fff" : T.ink3, background: overdue ? T.red : T.panelAlt, padding: "1px 6px", borderRadius: 2, marginLeft: leadDue ? 0 : 5, marginRight: leadDue ? 7 : 0, fontWeight: 700, whiteSpace: "nowrap" } },
-        (overdue ? "Overdue: " : "Due ") + (leadDue ? shortDueLabel(task.due) : formatDateLabel(task.due)),
-        task.repeat === "monthly" && React.createElement("i", { className: "ti ti-repeat", title: "Repeats monthly", style: { fontSize: 10, marginLeft: 4, verticalAlign: "-1px" }, "aria-hidden": true }));
-    // On a phone the leading date gets its own line so the title isn't squeezed.
-    const dueChip = dueChipEl;
-    // Reminders: what it is on the left, when it's due on the right in red (in
-    // place of the priority chip — reminders go by date, not priority).
-    const dueRightDates = leadDue && task.due ? resolveToDate(task.due) : [];
-    const dueToday = dueRightDates.length === 1 && toISODate(dueRightDates[0]) === toISODate(new Date());
+    const dueDates = task.due ? resolveToDate(task.due) : [];
+    const dueToday = dueDates.length === 1 && toISODate(dueDates[0]) === toISODate(new Date());
     const repeatMark = task.repeat === "monthly" && React.createElement("i", { className: "ti ti-repeat", title: "Repeats monthly", style: { fontSize: 11, marginLeft: 5, verticalAlign: "-1px" }, "aria-hidden": true });
+    // Outside Reminders the date is a small chip after the title. "Due today"
+    // is red; a date that has gone by is a solid red "Overdue".
+    const dueChip = !leadDue && task.due && !task.done && React.createElement("span", { style: { fontSize: 9.5, color: overdue ? "#fff" : dueToday ? T.red : T.ink3, background: overdue ? T.red : dueToday ? "transparent" : T.panelAlt, border: dueToday && !overdue ? `1px solid ${T.red}` : "1px solid transparent", padding: "1px 6px", borderRadius: 2, marginLeft: 5, fontWeight: 700, whiteSpace: "nowrap" } },
+        overdue ? "Overdue: " + shortDueLabel(task.due) : dueToday ? "Due today" : "Due " + shortDueLabel(task.due), repeatMark);
+    // Reminders: what it is on the left, when it's due on the right in red (in
+    // place of the priority chip \u2014 reminders go by date, not priority).
     // Due today is the one time the date turns into a can't-miss block: solid
     // red, white type, white keyline inside the edge.
     const dueRight = leadDue && task.due && !task.done && (dueToday
         ? React.createElement("span", { style: { flexShrink: 0, fontFamily: FONT_CONDENSED, fontSize: 13, fontWeight: 900, letterSpacing: "0.08em", textTransform: "uppercase", whiteSpace: "nowrap", color: "#fff", background: T.red, padding: "5px 11px", borderRadius: 3, outline: "1.5px solid #fff", outlineOffset: -4 } }, "Due today", repeatMark)
         : React.createElement("span", { style: { flexShrink: 0, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap", color: overdue ? "#fff" : T.red, background: overdue ? T.red : "transparent", padding: overdue ? "2px 7px" : 0, borderRadius: 2 } },
             (overdue ? "Overdue \u00B7 " : "") + shortDueLabel(task.due), repeatMark));
-
+    // Waiting On: how long it has been, on the right. Red once it passes two weeks.
+    const waitDays = waiting ? daysSince(task.waitSince) : 0;
+    const waitRight = waiting && !task.done && React.createElement("span", { title: task.waitSince ? "Waiting since " + formatDateLabel(task.waitSince) : undefined, style: { flexShrink: 0, fontSize: 11, fontWeight: 700, whiteSpace: "nowrap", color: waitDays >= 14 ? T.red : T.ink2 } }, waitDays === 0 ? "Since today" : waitDays === 1 ? "1 day" : `${waitDays} days`);
     return React.createElement("div", { className: "ev-row", ...(drag ? drag.rowProps : {}), style: { display: "flex", alignItems: "center", gap: 9, padding: "7px 0", borderBottom: `1px dashed ${T.lineSoft}`, ...(drag ? drag.rowStyle : {}) } },
         drag && drag.handle,
         React.createElement(Checkbox, { done: task.done, onToggle: () => onToggle(task.id) }),
         React.createElement("span", { style: { flex: 1, fontSize: 13, lineHeight: 1.4, color: task.done ? T.ink3 : T.ink, textDecoration: task.done ? "line-through" : "none", minWidth: 0 } },
             task.title,
+            task.notes && React.createElement(NoteMark, { note: task.notes }),
             task.rolledFrom && !task.done && React.createElement("span", { style: { fontSize: 9.5, color: T.red, marginLeft: 5, fontWeight: 600 } }, "\u21A9 rolled"),
-            !leadDue && dueChip,
-            task.notes && !task.done && React.createElement("div", { style: { fontSize: 11, color: T.ink3, marginTop: 2, lineHeight: 1.4 } }, task.notes)),
+            dueChip),
         dueRight,
-        !leadDue && !task.done && React.createElement("span", { style: { fontSize: 9, padding: "2px 6px", borderRadius: 2, flexShrink: 0, fontWeight: 700, ...priChip(task.priority) } }, task.priority),
+        waitRight,
+        waiting && !task.done && onFollowUp && React.createElement("button", { type: "button", onClick: () => onFollowUp(task), title: "Remind me to follow up", "aria-label": "Remind me to follow up", style: { flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4, background: "transparent", border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, cursor: "pointer", color: T.ink2, fontSize: 10, fontWeight: 700, padding: isMobile ? "7px 9px" : "2px 7px", fontFamily: "inherit" } },
+            React.createElement("i", { className: "ti ti-bell-plus", style: { fontSize: 12 }, "aria-hidden": true }),
+            !isMobile && "Follow up"),
+        !leadDue && !waiting && !task.done && React.createElement("button", { type: "button", onClick: onPriority ? (() => onPriority(task)) : undefined, title: onPriority ? "Tap to change priority" : undefined, "aria-label": `Priority: ${task.priority}. Tap to change.`, style: { fontSize: 9, padding: isMobile ? "6px 8px" : "2px 6px", borderRadius: 2, flexShrink: 0, fontWeight: 700, fontFamily: "inherit", cursor: onPriority ? "pointer" : "default", ...priChip(task.priority) } }, task.priority),
         React.createElement("button", { onClick: () => onEdit(task), className: "ev-handle", style: C.iBtn(isMobile) },
             React.createElement("i", { className: "ti ti-dots", style: { fontSize: 14 }, "aria-hidden": true })));
 }
@@ -3567,15 +3580,15 @@ function moveInList(list, fromId, toId, after) {
     return n;
 }
 // Display order for a Today section. Reminders always go by soonest due date.
-// Every other section goes by priority until it has been arranged by hand
-// (any task carrying `mo`), after which the saved order is the order shown.
+// Every other section goes High, then Medium, then Low, always (V2.18). Within
+// one priority the saved order is kept, which is what dragging rearranges.
 // Checked-off tasks always sink to the bottom.
 function orderTasks(list, isReminders) {
-    const manual = !isReminders && list.some(t => t.mo);
     return [...list].sort((a, b) => a.done !== b.done ? (a.done ? 1 : -1)
         : isReminders ? ((dueSortValue(a) - dueSortValue(b)) || byPriority(a, b))
-            : manual ? 0 : byPriority(a, b));
+            : byPriority(a, b));
 }
+const PRIORITY_CYCLE = { low: "medium", medium: "high", high: "low" };
 function findReorderScroller(el) {
     let n = el && el.parentElement;
     while (n && n !== document.body && n !== document.documentElement) {
@@ -3731,7 +3744,7 @@ function TimeField({ value, onChange, placeholder, inputStyle, wrapStyle, onKeyD
         if (!btnRef.current)
             return;
         const r = btnRef.current.getBoundingClientRect();
-        const w = Math.min(240, window.innerWidth - 16), h = popRef.current ? popRef.current.offsetHeight : 190;
+        const w = Math.min(isMobile ? 300 : 270, window.innerWidth - 16), h = popRef.current ? popRef.current.offsetHeight : 190;
         const left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8));
         const below = r.bottom + 6;
         const top = below + h > window.innerHeight - 8 ? Math.max(8, r.top - h - 6) : below;
@@ -3762,19 +3775,319 @@ function TimeField({ value, onChange, placeholder, inputStyle, wrapStyle, onKeyD
     const rowLabel = { width: 44, flexShrink: 0, fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.1em", color: T.ink3 };
     return React.createElement("div", { style: { position: "relative", display: "flex", minWidth: 0, ...wrapStyle } },
         React.createElement("input", { value: value, onChange: e => onChange(e.target.value), onKeyDown: onKeyDown, placeholder: placeholder, "aria-label": ariaLabel || "Time", style: { ...inputStyle, flex: 1, width: "100%", minWidth: 0, paddingRight: isMobile ? 40 : 30, boxSizing: "border-box" } }),
-        React.createElement("button", { ref: btnRef, type: "button", onClick: () => setOpen(o => !o), title: "Pick a time", "aria-label": "Pick a time", "aria-expanded": open, style: { position: "absolute", right: 0, top: 0, bottom: 0, width: isMobile ? 40 : 30, display: "flex", alignItems: "center", justifyContent: "center", background: "none", border: "none", cursor: "pointer", color: open ? T.red : T.ink2, padding: 0 } },
+        React.createElement("button", { ref: btnRef, type: "button", onClick: () => {
+                // V2.18 — an empty field opens on the next :00 or :30, never on
+                // whatever minute it happens to be.
+                if (!open && !String(value || "").trim())
+                    onChange(formatTimeLabel(nextHalfHour(), ""));
+                setOpen(o => !o);
+            }, title: "Pick a time", "aria-label": "Pick a time", "aria-expanded": open, style: { position: "absolute", right: 0, top: 0, bottom: 0, width: isMobile ? 40 : 30, display: "flex", alignItems: "center", justifyContent: "center", background: "none", border: "none", cursor: "pointer", color: open ? T.red : T.ink2, padding: 0 } },
             React.createElement("i", { className: "ti ti-clock", style: { fontSize: isMobile ? 18 : 14 }, "aria-hidden": true })),
-        open && React.createElement("div", { ref: popRef, role: "dialog", "aria-label": "Pick a time", onClick: e => e.stopPropagation(), style: { position: "fixed", left: pos ? pos.left : 0, top: pos ? pos.top : 0, width: pos ? pos.w : 240, visibility: pos ? "visible" : "hidden", zIndex: 300, background: T.panel, border: `2px solid ${T.line}`, borderRadius: 6, boxShadow: "0 8px 28px rgba(0,0,0,0.25)", padding: "12px 12px 10px", boxSizing: "border-box" } },
+        open && React.createElement("div", { ref: popRef, role: "dialog", "aria-label": "Pick a time", onClick: e => e.stopPropagation(), style: { position: "fixed", left: pos ? pos.left : 0, top: pos ? pos.top : 0, width: pos ? pos.w : 270, visibility: pos ? "visible" : "hidden", zIndex: 300, background: T.panel, border: `2px solid ${T.line}`, borderRadius: 6, boxShadow: "0 8px 28px rgba(0,0,0,0.25)", padding: "12px 12px 10px", boxSizing: "border-box" } },
             React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 8 } },
                 React.createElement("span", { style: rowLabel }, "Starts"),
-                React.createElement("input", { type: "time", autoFocus: !isMobile, value: start, onChange: e => onChange(formatTimeLabel(e.target.value, e.target.value ? end : "")), "aria-label": "Start time", style: timeInput })),
+                React.createElement("div", { style: { flex: 1, minWidth: 0 } }, React.createElement(TimeSelect, { value: start, onChange: v => onChange(formatTimeLabel(v, v ? end : "")), ariaLabel: "Start time" }))),
             React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 4 } },
                 React.createElement("span", { style: rowLabel }, "Ends"),
-                React.createElement("input", { type: "time", value: end, onChange: e => onChange(formatTimeLabel(start, e.target.value)), "aria-label": "End time (optional)", style: timeInput })),
+                React.createElement("div", { style: { flex: 1, minWidth: 0 } }, React.createElement(TimeSelect, { value: end, optional: true, after: start, onChange: v => onChange(formatTimeLabel(start, v)), ariaLabel: "End time (optional)" }))),
             React.createElement("div", { style: { fontSize: 10.5, color: T.ink3, marginBottom: 10, paddingLeft: 52 } }, "End time is optional."),
             React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 } },
                 React.createElement("button", { type: "button", onClick: () => onChange(""), style: { background: "none", border: "none", cursor: "pointer", color: T.ink3, fontSize: 11.5, fontWeight: 600, padding: isMobile ? "8px 4px" : "4px 2px" } }, "Clear"),
                 React.createElement("button", { type: "button", onClick: () => setOpen(false), style: { padding: isMobile ? "9px 18px" : "6px 16px", borderRadius: 3, border: "none", cursor: "pointer", background: T.ink, color: "#FFFFFF", fontSize: 11.5, fontWeight: 700 } }, "Done"))));
+}
+// ── V2.18: shared date / time / note pieces ──────────────────────────────────
+// One calendar grid and one time picker for the whole app, so a date or a time
+// is chosen the same way everywhere (Edit Task, Reminders, Calendar, Time
+// Clock) instead of through each browser's own date and time fields.
+function isIsoDate(s) {
+    return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s);
+}
+function isoAddDays(iso, n) {
+    const d = isIsoDate(iso) ? new Date(parseInt(iso.slice(0, 4)), parseInt(iso.slice(5, 7)) - 1, parseInt(iso.slice(8, 10))) : new Date();
+    d.setDate(d.getDate() + n);
+    return toISODate(d);
+}
+// Whole days from an ISO date to today (0 = today). 0 for anything unreadable.
+function daysSince(iso) {
+    if (!isIsoDate(iso))
+        return 0;
+    const a = new Date(parseInt(iso.slice(0, 4)), parseInt(iso.slice(5, 7)) - 1, parseInt(iso.slice(8, 10)));
+    const b = new Date();
+    b.setHours(0, 0, 0, 0);
+    return Math.max(0, Math.round((b - a) / 86400000));
+}
+// The next :00 or :30 from now, as "HH:MM" — where a time picker opens.
+function nextHalfHour() {
+    const d = new Date();
+    let h = d.getHours();
+    const m = d.getMinutes() < 30 ? 30 : 0;
+    if (m === 0)
+        h = (h + 1) % 24;
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
+}
+// Finds a date written inside an item's title ("send invoice friday", "call
+// the studio 12/28", "pay rent on the 1st") so it can become the due date.
+// Deliberately narrow: full weekday names, today / tomorrow / tonight, a
+// month name followed by a day, m/d, and "the 9th". Returns the ISO date and
+// the title with that phrase taken out, or null when nothing is found.
+function extractDateFromTitle(title) {
+    const text = String(title || "");
+    const MON = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+    const core = "(today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|" + MON + "\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?|\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?|the\\s+\\d{1,2}(?:st|nd|rd|th))";
+    const re = new RegExp("(^|\\s)((on|by|due|next|this)\\s+)?" + core + "(?=$|[\\s,.!?])", "ig");
+    // The date has to close the title ("... friday") or be introduced by
+    // on / by / due / next / this, so "Sunday School" or "1/2 of the footage"
+    // in the middle of a title is left alone.
+    let m, hit = null;
+    while ((m = re.exec(text))) {
+        const atEnd = /^[\s.!?,]*$/.test(text.slice(m.index + m[0].length));
+        if (!m[3] && !atEnd)
+            continue;
+        if (/friday/i.test(m[4]) && /black$/i.test(text.slice(0, m.index).trim()))
+            continue;
+        hit = m;
+        break;
+    }
+    if (!hit)
+        return null;
+    const phrase = hit[4].toLowerCase();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    let d = null;
+    const DAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    const md = phrase.match(/^([a-z]{3})[a-z]*\.?\s+(\d{1,2})/);
+    if (phrase === "today" || phrase === "tonight")
+        d = new Date(today);
+    else if (phrase === "tomorrow") {
+        d = new Date(today);
+        d.setDate(d.getDate() + 1);
+    }
+    else if (DAYS.includes(phrase)) {
+        let diff = (DAYS.indexOf(phrase) - today.getDay() + 7) % 7;
+        if (diff === 0 && (hit[3] || "").toLowerCase() === "next")
+            diff = 7;
+        d = new Date(today);
+        d.setDate(d.getDate() + diff);
+    }
+    else if (md && !phrase.startsWith("the")) {
+        const mo = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].indexOf(md[1]);
+        const day = parseInt(md[2]);
+        if (mo < 0 || day < 1 || day > 31)
+            return null;
+        d = new Date(today.getFullYear(), mo, day);
+        if (d.getMonth() !== mo)
+            return null;
+        if (d < today)
+            d = new Date(today.getFullYear() + 1, mo, day);
+    }
+    else {
+        const pinned = parseDueInput(phrase);
+        const dates = pinned ? resolveToDate(pinned) : [];
+        if (dates.length !== 1)
+            return null;
+        d = dates[0];
+        // m/d with no year that already went by means next year's.
+        if (d < today && /^\d{1,2}\/\d{1,2}$/.test(phrase))
+            d = new Date(d.getFullYear() + 1, d.getMonth(), d.getDate());
+    }
+    const start = hit.index + hit[1].length;
+    const rest = (text.slice(0, start) + " " + text.slice(hit.index + hit[0].length)).replace(/\s{2,}/g, " ").replace(/\s+([,.!?])/g, "$1").replace(/[\s,]+$/, "").replace(/\s+(?:for|on|by|due|at|until|till)$/i, "").trim();
+    if (rest.length < 2)
+        return null;
+    return { iso: toISODate(d), title: rest };
+}
+// "Send invoice to Dana" -> "Payment from Dana". Used when a finished invoice
+// task is turned into something to wait on.
+function paymentTitleFromInvoice(title) {
+    const t = String(title || "").trim().replace(/[.!]+$/, "");
+    const clean = s => s.trim().replace(/^(?:the|an?)\s+/i, "");
+    let m = t.match(/\binvoice\s+to\s+(.+)$/i);
+    if (m)
+        return "Payment from " + clean(m[1]);
+    m = t.match(/\binvoice\s+for\s+(.+)$/i);
+    if (m && !/^(?:send|email|submit|sent)?\s*invoice\s+\S+\s+for\b/i.test(t))
+        return "Payment for " + clean(m[1]);
+    m = t.match(/^(?:send|email|submit|sent)\s+(.+?)\s+(?:an?\s+|the\s+|their\s+|his\s+|her\s+)?invoice$/i);
+    if (m && !/^(?:an?|the|my|out)$/i.test(m[1].trim()))
+        return "Payment from " + clean(m[1]);
+    m = t.match(/^invoice\s+(.+?)(?:\s+for\s+.+)?$/i);
+    if (m)
+        return "Payment from " + clean(m[1]);
+    const left = t.replace(/^(?:send|email|submit|sent)\s+/i, "").replace(/^(?:the|an?|my|out)\s+/i, "");
+    return /^invoices?$/i.test(left) || !left ? "Invoice payment" : "Payment for " + left;
+}
+// A small pop-up pinned to the control that opened it: fixed to the screen,
+// flips above when there's no room below, closes on an outside tap or Escape.
+function useAnchoredPop(width, estHeight) {
+    const [open, setOpen] = useState(false);
+    const [pos, setPos] = useState(null);
+    const btnRef = useRef(null), popRef = useRef(null);
+    const place = () => {
+        if (!btnRef.current)
+            return;
+        const r = btnRef.current.getBoundingClientRect();
+        const w = Math.min(width, window.innerWidth - 16), h = popRef.current ? popRef.current.offsetHeight : estHeight;
+        const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+        const below = r.bottom + 6;
+        const top = below + h > window.innerHeight - 8 ? Math.max(8, r.top - h - 6) : below;
+        setPos({ left, top, w });
+    };
+    useLayoutEffect(() => {
+        if (open)
+            place();
+        else
+            setPos(null);
+    }, [open]);
+    useEffect(() => {
+        if (!open)
+            return;
+        const inside = t => (popRef.current && popRef.current.contains(t)) || (btnRef.current && btnRef.current.contains(t));
+        const down = e => { if (!inside(e.target))
+            setOpen(false); };
+        const key = e => { if (e.key === "Escape")
+            setOpen(false); };
+        document.addEventListener("pointerdown", down, true);
+        document.addEventListener("keydown", key);
+        window.addEventListener("scroll", place, true);
+        window.addEventListener("resize", place);
+        return () => {
+            document.removeEventListener("pointerdown", down, true);
+            document.removeEventListener("keydown", key);
+            window.removeEventListener("scroll", place, true);
+            window.removeEventListener("resize", place);
+        };
+    }, [open]);
+    const popStyle = { position: "fixed", left: pos ? pos.left : 0, top: pos ? pos.top : 0, width: pos ? pos.w : width, visibility: pos ? "visible" : "hidden", zIndex: 300, background: T.panel, border: `2px solid ${T.line}`, borderRadius: 6, boxShadow: "0 8px 28px rgba(0,0,0,0.25)", boxSizing: "border-box" };
+    return { open, setOpen, btnRef, popRef, popStyle };
+}
+const CAL_MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const CAL_DOW_LETTERS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+// The month grid itself: tap a day. Today is ringed in red, the chosen day is
+// filled black.
+function CalendarGrid({ value, onPick }) {
+    const isMobile = useIsMobile();
+    const sel = isIsoDate(value) ? value : "";
+    const [ym, setYm] = useState(() => {
+        const d = sel ? new Date(parseInt(sel.slice(0, 4)), parseInt(sel.slice(5, 7)) - 1, 1) : new Date();
+        return { y: d.getFullYear(), m: d.getMonth() };
+    });
+    const todayIso = toISODate(new Date());
+    const lead = new Date(ym.y, ym.m, 1).getDay();
+    const dim = new Date(ym.y, ym.m + 1, 0).getDate();
+    const cells = [];
+    for (let i = 0; i < lead; i++)
+        cells.push(null);
+    for (let d = 1; d <= dim; d++)
+        cells.push(d);
+    while (cells.length % 7)
+        cells.push(null);
+    const step = n => setYm(p => { const d = new Date(p.y, p.m + n, 1); return { y: d.getFullYear(), m: d.getMonth() }; });
+    const h = isMobile ? 38 : 29;
+    const navBtn = { width: isMobile ? 40 : 28, height: isMobile ? 36 : 26, display: "flex", alignItems: "center", justifyContent: "center", background: "none", border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, cursor: "pointer", color: T.ink, padding: 0 };
+    return React.createElement("div", null,
+        React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 8 } },
+            React.createElement("button", { type: "button", onClick: () => step(-1), "aria-label": "Previous month", style: navBtn },
+                React.createElement("i", { className: "ti ti-chevron-left", style: { fontSize: 14 }, "aria-hidden": true })),
+            React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 14, textTransform: "uppercase", letterSpacing: "0.08em", color: T.ink } }, `${CAL_MONTH_NAMES[ym.m]} ${ym.y}`),
+            React.createElement("button", { type: "button", onClick: () => step(1), "aria-label": "Next month", style: navBtn },
+                React.createElement("i", { className: "ti ti-chevron-right", style: { fontSize: 14 }, "aria-hidden": true }))),
+        React.createElement("div", { style: { display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: 2 } },
+            CAL_DOW_LETTERS.map((d, i) => React.createElement("div", { key: "h" + i, style: { textAlign: "center", fontSize: 9, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: T.ink3, padding: "2px 0 4px" } }, d)),
+            cells.map((d, i) => {
+                if (d === null)
+                    return React.createElement("div", { key: "e" + i });
+                const iso = `${ym.y}-${String(ym.m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+                const isSel = iso === sel, isToday = iso === todayIso;
+                return React.createElement("button", { key: iso, type: "button", onClick: () => onPick(iso), "aria-label": formatDateLabel(iso), "aria-pressed": isSel, style: { height: h, borderRadius: 3, cursor: "pointer", padding: 0, fontFamily: "inherit", fontSize: isMobile ? 15 : 12.5, fontWeight: isSel || isToday ? 700 : 500, background: isSel ? T.ink : "transparent", color: isSel ? "#FFFFFF" : isToday ? T.red : T.ink, border: isToday && !isSel ? `1.5px solid ${T.red}` : "1.5px solid transparent" } }, d);
+            })));
+}
+// A date control: shows the chosen day with its weekday ("Sat, Dec 19") and
+// opens the month grid when tapped. `value` is "" or an ISO date.
+function DateField({ value, onChange, placeholder = "Pick a date", ariaLabel, style, invalid, clearable = true }) {
+    const isMobile = useIsMobile();
+    const pop = useAnchoredPop(isMobile ? 304 : 256, 340);
+    const has = isIsoDate(value);
+    const quick = { padding: isMobile ? "8px 12px" : "4px 10px", borderRadius: 3, cursor: "pointer", fontSize: 11, fontWeight: 700, background: "transparent", border: `1.5px solid ${T.lineSoft}`, color: T.ink2, fontFamily: "inherit" };
+    const pick = iso => { onChange(iso); pop.setOpen(false); };
+    return React.createElement(React.Fragment, null,
+        React.createElement("button", { ref: pop.btnRef, type: "button", onClick: () => pop.setOpen(o => !o), "aria-label": ariaLabel || placeholder, "aria-expanded": pop.open, title: has ? formatDateLabel(value) : placeholder, style: { width: "100%", minWidth: 0, display: "flex", alignItems: "center", gap: 7, fontSize: isMobile ? 15 : 12.5, padding: isMobile ? "9px 10px" : "6px 10px", background: T.panelAlt, border: `1.5px solid ${invalid ? T.red : pop.open ? T.ink : T.lineSoft}`, borderRadius: 3, color: has ? T.ink : T.ink3, cursor: "pointer", fontFamily: "inherit", fontWeight: has ? 600 : 400, boxSizing: "border-box", textAlign: "left", ...style } },
+            React.createElement("i", { className: "ti ti-calendar", style: { fontSize: isMobile ? 16 : 13, flexShrink: 0, color: pop.open ? T.red : T.ink2 }, "aria-hidden": true }),
+            React.createElement("span", { style: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, has ? shortDueLabel(value) : placeholder)),
+        pop.open && React.createElement("div", { ref: pop.popRef, role: "dialog", "aria-label": "Pick a date", onClick: e => e.stopPropagation(), style: { ...pop.popStyle, padding: "12px 12px 10px" } },
+            React.createElement(CalendarGrid, { value: value, onPick: pick }),
+            React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 6, marginTop: 10, flexWrap: "wrap" } },
+                React.createElement("button", { type: "button", onClick: () => pick(toISODate(new Date())), style: quick }, "Today"),
+                React.createElement("button", { type: "button", onClick: () => pick(isoAddDays(toISODate(new Date()), 1)), style: quick }, "Tomorrow"),
+                clearable && has && React.createElement("button", { type: "button", onClick: () => pick(""), style: { ...quick, marginLeft: "auto", border: "none", color: T.ink3 } }, "Clear"))));
+}
+// Hour / minute / AM-PM. Minutes step by quarter hours, so a time lands on
+// :00 or :30 (or :15 / :45) instead of whatever minute it happens to be.
+// `value` is "" or "HH:MM" (24h). `after` (optional "HH:MM") is the start a
+// new end time should come after.
+function TimeSelect({ value, onChange, ariaLabel, optional, after }) {
+    const isMobile = useIsMobile();
+    const m = /^(\d{1,2}):(\d{2})$/.exec(value || "");
+    const H = m ? parseInt(m[1]) : null, M = m ? parseInt(m[2]) : null;
+    const h12 = H === null ? "" : String(H % 12 === 0 ? 12 : H % 12);
+    const ap = H === null ? "" : (H >= 12 ? "PM" : "AM");
+    const mins = [0, 15, 30, 45];
+    if (M !== null && !mins.includes(M))
+        mins.push(M);
+    mins.sort((a, b) => a - b);
+    const emit = (hv, mv, apv) => {
+        let h = parseInt(hv) % 12;
+        if (apv === "PM")
+            h += 12;
+        onChange(String(h).padStart(2, "0") + ":" + String(mv).padStart(2, "0"));
+    };
+    const onHour = v => {
+        if (v === "")
+            return onChange("");
+        if (ap)
+            return emit(v, M, ap);
+        // First pick: morning for 7 to 11, afternoon otherwise; an end time
+        // lands after its start.
+        const n = parseInt(v);
+        let guess = n >= 7 && n <= 11 ? "AM" : "PM";
+        const am = /^(\d{1,2}):(\d{2})$/.exec(after || "");
+        if (am) {
+            const startMin = parseInt(am[1]) * 60 + parseInt(am[2]);
+            const asAm = (n % 12) * 60, asPm = asAm + 720;
+            guess = asAm > startMin ? "AM" : (asPm > startMin ? "PM" : "AM");
+        }
+        emit(v, 0, guess);
+    };
+    const sel = { fontSize: isMobile ? 16 : 13, padding: isMobile ? "7px 4px" : "5px 4px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: H === null ? T.ink3 : T.ink, outline: "none", fontFamily: "inherit", boxSizing: "border-box", minWidth: 0, cursor: "pointer" };
+    return React.createElement("div", { role: "group", "aria-label": ariaLabel || "Time", style: { display: "flex", alignItems: "center", gap: 4, minWidth: 0 } },
+        React.createElement("select", { value: h12, onChange: e => onHour(e.target.value), "aria-label": "Hour", style: { ...sel, flex: "1 1 0" } },
+            (optional || H === null) && React.createElement("option", { value: "" }, "\u2014"),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(n => React.createElement("option", { key: n, value: String(n) }, n))),
+        React.createElement("span", { style: { color: T.red, fontWeight: 700 } }, ":"),
+        React.createElement("select", { value: M === null ? "0" : String(M), disabled: H === null, onChange: e => emit(h12, parseInt(e.target.value), ap), "aria-label": "Minutes", style: { ...sel, flex: "1 1 0", opacity: H === null ? 0.5 : 1 } }, mins.map(n => React.createElement("option", { key: n, value: String(n) }, String(n).padStart(2, "0")))),
+        React.createElement("select", { value: ap || "PM", disabled: H === null, onChange: e => emit(h12, M, e.target.value), "aria-label": "AM or PM", style: { ...sel, flex: "1 1 0", opacity: H === null ? 0.5 : 1 } },
+            React.createElement("option", { value: "AM" }, "AM"),
+            React.createElement("option", { value: "PM" }, "PM")));
+}
+// A red asterisk on anything that carries a note. Tap it and the note pops up.
+function NoteMark({ note, big }) {
+    const isMobile = useIsMobile();
+    const pop = useAnchoredPop(270, 110);
+    return React.createElement(React.Fragment, null,
+        React.createElement("button", { ref: pop.btnRef, type: "button", onClick: e => { e.stopPropagation(); pop.setOpen(o => !o); }, title: "Show note", "aria-label": "Show note", "aria-expanded": pop.open, style: { display: "inline-flex", alignItems: "center", justifyContent: "center", background: "none", border: "none", cursor: "pointer", color: T.red, fontWeight: 900, fontFamily: "inherit", fontSize: isMobile ? 22 : (big ? 20 : 17), lineHeight: 0.6, height: isMobile ? 26 : 14, padding: isMobile ? "0 8px" : "0 4px", marginLeft: 1, verticalAlign: "middle", position: "relative", top: isMobile ? 3 : 3 } }, "*"),
+        pop.open && React.createElement("div", { ref: pop.popRef, role: "dialog", "aria-label": "Note", onClick: e => e.stopPropagation(), style: { ...pop.popStyle, padding: "10px 12px 11px", textDecoration: "none" } },
+            React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.12em", color: T.red, marginBottom: 5 } }, "Note"),
+            React.createElement("div", { style: { fontSize: 13, fontWeight: 400, color: T.ink, lineHeight: 1.5, whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 220, overflowY: "auto" } }, note)));
+}
+// " \u00B7 Dumbo" after an event's title, when the event has a place.
+function eventPlace(ev) {
+    return ev && ev.location ? React.createElement("span", { style: { color: T.ink3, fontWeight: 400 } }, " \u00B7 " + ev.location) : null;
+}
+// The quiet "Done (3)" row a section's finished items fold into.
+function DoneFold({ count, open, onToggle }) {
+    const isMobile = useIsMobile();
+    return React.createElement("button", { type: "button", onClick: onToggle, "aria-expanded": open, style: { display: "flex", alignItems: "center", gap: 5, width: "100%", background: "none", border: "none", cursor: "pointer", padding: isMobile ? "10px 0 6px" : "7px 0 3px", color: T.ink3, fontSize: 10.5, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", fontFamily: "inherit", textAlign: "left" } },
+        React.createElement("i", { className: `ti ${open ? "ti-chevron-down" : "ti-chevron-right"}`, style: { fontSize: 12 }, "aria-hidden": true }),
+        `Done (${count})`);
 }
 // ── Modals ────────────────────────────────────────────────────────────────────
 function TaskModal({ task, onSave, onDelete, onClose }) {
@@ -3785,16 +4098,48 @@ function TaskModal({ task, onSave, onDelete, onClose }) {
     const [due, setDue] = useState(() => { const d = task.due || ""; const r = d ? resolveToDate(d) : []; return r.length === 1 ? toISODate(r[0]) : d; });
     // Round 14 — "the 9th" style input + monthly repeat for bills.
     const [repeat, setRepeat] = useState(task.repeat === "monthly");
+    // V2.18 — Waiting On is picked like a section, but the item stays filed
+    // under People with the day the waiting started.
+    const [waiting, setWaiting] = useState(!!task.waitSince);
+    const [waitSince, setWaitSince] = useState(task.waitSince || "");
+    const [notToday, setNotToday] = useState(false);
+    const todayIso = toISODate(new Date());
     const duePinned = due.trim() ? parseDueInput(due.trim()) : null;
     const dueDates = duePinned ? resolveToDate(duePinned) : [];
-    const canRepeat = dueDates.length === 1;
+    const canRepeat = dueDates.length === 1 && !waiting;
     // A reminder is defined by its date: no date, no saving it into Reminders.
-    const isReminder = section === "doFirst";
+    const isReminder = section === "doFirst" && !waiting;
     const needsDate = isReminder && dueDates.length === 0;
     // Calendar picker for a plain date (or no date yet); the old free-text box
     // only survives for a legacy value the picker can't show (e.g. a date range).
-    const usePicker = !due || /^\d{4}-\d{2}-\d{2}$/.test(due);
+    const usePicker = !due || isIsoDate(due);
     const notesMic = useDictation(notes, setNotes);
+    const secOpts = [...SECS.map(s => ({ key: s.key, label: s.label, icon: s.icon })), { key: "__waiting", label: "Waiting On", icon: "ti-hourglass" }];
+    const curSec = waiting ? "__waiting" : section;
+    const pickSection = k => {
+        if (k === "__waiting") {
+            setSection("people");
+            setWaiting(true);
+            if (!waitSince)
+                setWaitSince(todayIso);
+            return;
+        }
+        setWaiting(false);
+        setSection(k);
+        if (k === "doFirst" && !due)
+            setDue(todayIso);
+    };
+    // Everything the pop-up can change, as one task. waitSince is dropped
+    // unless the item is in Waiting On.
+    const build = over => {
+        const { waitSince: _w, ...base } = task;
+        return { ...base, title, section, notes, priority, due: due.trim() ? duePinned : null, repeat: repeat && canRepeat ? "monthly" : null, repeatDay: repeat && canRepeat ? (task.repeat === "monthly" && task.repeatDay && task.due === duePinned ? task.repeatDay : dueDates[0].getDate()) : null, ...(waiting ? { waitSince: isIsoDate(waitSince) ? waitSince : todayIso } : {}), ...over };
+    };
+    // "Not today": pick the day and it goes straight to Reminders.
+    const sendToDay = iso => {
+        const { waitSince: _w, ...base } = task;
+        onSave({ ...base, title, notes, priority, section: "doFirst", due: iso, repeat: null, repeatDay: null });
+    };
     // Round 14d: fixed to the screen (was absolute to the page) and scrollable
     // inside, so Save can never end up below the bottom of a short window.
     return React.createElement("div", { onClick: onClose, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: isMobile ? "flex-start" : "center", justifyContent: "center", zIndex: 80, padding: isMobile ? "4vh 0 0" : 0, boxSizing: "border-box" } },
@@ -3803,19 +4148,38 @@ function TaskModal({ task, onSave, onDelete, onClose }) {
                 React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 900, fontSize: 18, textTransform: "uppercase", letterSpacing: "0.02em", color: T.ink } }, "Edit Task"),
                 React.createElement("button", { onClick: onClose, style: C.iBtn(isMobile) },
                     React.createElement("i", { className: "ti ti-x", style: { fontSize: 15 } }))),
-            React.createElement("div", { style: { marginBottom: 16 } },
-                React.createElement("input", { autoFocus: true, value: title, onChange: e => setTitle(e.target.value), style: { width: "100%", fontSize: 15, fontWeight: 600, fontFamily: "inherit", padding: "7px 0 10px", background: "transparent", border: "none", borderBottom: `2px solid ${T.line}`, color: T.ink, outline: "none", boxSizing: "border-box" } })),
-            !isReminder && React.createElement("span", { style: C.lbl }, "Priority"),
-            !isReminder && React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 14 } }, ["high", "medium", "low"].map(p => React.createElement("button", { key: p, onClick: () => setPriority(p), style: C.pill(priority === p, isMobile) }, p))),
+            React.createElement("div", { style: { marginBottom: 12 } },
+                React.createElement("input", { autoFocus: !isMobile, value: title, onChange: e => setTitle(e.target.value), style: { width: "100%", fontSize: 15, fontWeight: 600, fontFamily: "inherit", padding: "7px 0 10px", background: "transparent", border: "none", borderBottom: `2px solid ${T.line}`, color: T.ink, outline: "none", boxSizing: "border-box" } })),
+            // V2.18 — "Not today": for something typed in that isn't actually
+            // due today. Pick the day and it moves to Reminders in one step.
+            !isReminder && React.createElement("div", { style: { marginBottom: 14 } },
+                React.createElement("button", { type: "button", onClick: () => setNotToday(v => !v), "aria-expanded": notToday, style: { display: "inline-flex", alignItems: "center", gap: 6, padding: isMobile ? "9px 12px" : "5px 11px", borderRadius: 3, cursor: "pointer", fontSize: 11, fontWeight: 700, fontFamily: "inherit", background: notToday ? T.ink : "transparent", color: notToday ? "#FFFFFF" : T.ink, border: `1.5px solid ${notToday ? T.ink : T.lineSoft}` } },
+                    React.createElement("i", { className: "ti ti-calendar-due", style: { fontSize: 13 }, "aria-hidden": true }),
+                    "Not today"),
+                notToday && React.createElement("div", { style: { marginTop: 8, padding: "10px 10px 8px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 4 } },
+                    React.createElement("div", { style: { fontSize: 11.5, color: T.ink2, marginBottom: 8, lineHeight: 1.4 } }, "Pick the day. It moves to Reminders and shows up on that date."),
+                    React.createElement(CalendarGrid, { value: "", onPick: sendToDay }))),
+            !isReminder && !waiting && React.createElement("span", { style: C.lbl }, "Priority"),
+            !isReminder && !waiting && React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 14 } }, ["high", "medium", "low"].map(p => React.createElement("button", { key: p, onClick: () => setPriority(p), style: C.pill(priority === p, isMobile) }, p))),
             React.createElement("span", { style: C.lbl }, "Section"),
-            React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 } }, SECS.map(s => React.createElement("button", { key: s.key, onClick: () => { setSection(s.key); if (s.key === "doFirst" && !due) setDue(toISODate(new Date())); }, style: { ...C.pill(section === s.key, isMobile), fontSize: 10.5 } }, s.label))),
-            React.createElement("span", { style: C.lbl }, isReminder ? "Due date" : "Due (optional)"),
-            React.createElement("div", { style: { marginBottom: 5 } }, usePicker
-                ? React.createElement("input", { type: "date", value: due, onChange: e => setDue(e.target.value), "aria-label": "Due date", style: { width: "100%", fontSize: isMobile ? 16 : 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${needsDate ? T.red : T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box", fontFamily: "inherit" } })
+            // V2.18 — an even two-column grid, each section with its icon.
+            React.createElement("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 14 } }, secOpts.map(s => {
+                const on = curSec === s.key;
+                return React.createElement("button", { key: s.key, type: "button", onClick: () => pickSection(s.key), "aria-pressed": on, style: { display: "flex", alignItems: "center", gap: 7, minWidth: 0, padding: isMobile ? "10px 10px" : "7px 9px", borderRadius: 3, cursor: "pointer", fontSize: 11.5, fontWeight: on ? 700 : 500, fontFamily: "inherit", textAlign: "left", background: on ? T.ink : "transparent", color: on ? "#FFFFFF" : T.ink2, border: `1.5px solid ${on ? T.ink : T.lineSoft}`, transition: "all .12s" } },
+                    React.createElement("i", { className: `ti ${s.icon}`, style: { fontSize: 14, flexShrink: 0, color: on ? "#FFFFFF" : T.ink3 }, "aria-hidden": true }),
+                    React.createElement("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, s.label));
+            })),
+            waiting && React.createElement(React.Fragment, null,
+                React.createElement("span", { style: C.lbl }, "Waiting since"),
+                React.createElement("div", { style: { marginBottom: 14 } },
+                    React.createElement(DateField, { value: isIsoDate(waitSince) ? waitSince : todayIso, onChange: v => setWaitSince(v || todayIso), clearable: false, ariaLabel: "Waiting since" }))),
+            !waiting && React.createElement("span", { style: C.lbl }, isReminder ? "Due date" : "Due (optional)"),
+            !waiting && React.createElement("div", { style: { marginBottom: 5 } }, usePicker
+                ? React.createElement(DateField, { value: due, onChange: setDue, placeholder: isReminder ? "Pick a due date" : "Add a due date", ariaLabel: "Due date", invalid: needsDate, clearable: !isReminder })
                 : React.createElement("input", { value: due, onChange: e => setDue(e.target.value), placeholder: "e.g. Thursday, the 9th, 12/9", style: { width: "100%", fontSize: isMobile ? 16 : 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${needsDate ? T.red : T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box", fontFamily: "inherit" } })),
             // Which day that actually is — so "12/9" never needs looking up.
-            React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: needsDate ? T.red : T.ink, marginBottom: 10, paddingLeft: 2, minHeight: 16 } }, dueDates.length
-                ? formatDateLabel(duePinned)
+            !waiting && React.createElement("div", { style: { fontSize: 12, fontWeight: 700, color: needsDate ? T.red : T.ink, marginBottom: 10, paddingLeft: 2, minHeight: 16 } }, dueDates.length
+                ? formatDateLabel(duePinned) + (!isReminder && dueDates.length === 1 && toISODate(dueDates[0]) > todayIso ? ". Saving moves this to Reminders." : "")
                 : needsDate ? "Pick a due date. A reminder needs one." : ""),
             canRepeat && React.createElement("button", { type: "button", onClick: () => setRepeat(r => !r), title: "For bills and anything else due the same day every month", style: { display: "inline-flex", alignItems: "center", gap: 5, marginBottom: 12, padding: isMobile ? "8px 12px" : "4px 10px", borderRadius: 3, cursor: "pointer", fontSize: 10.5, fontWeight: 700, background: repeat ? T.ink : "transparent", color: repeat ? "#FFFFFF" : T.ink2, border: `1.5px solid ${repeat ? T.ink : T.lineSoft}` } },
                 React.createElement("i", { className: "ti ti-repeat", style: { fontSize: 12 }, "aria-hidden": true }),
@@ -3824,7 +4188,7 @@ function TaskModal({ task, onSave, onDelete, onClose }) {
                 React.createElement("textarea", { value: notes, onChange: e => setNotes(e.target.value), placeholder: "Note (optional)", rows: 4, style: { flex: 1, minWidth: 0, fontSize: 12, padding: "8px 10px", fontFamily: "inherit", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink2, resize: "none", outline: "none" } }),
                 notesMic.supported && React.createElement(MicBtn, { listening: notesMic.listening, onToggle: notesMic.toggle, small: true, style: { alignSelf: "flex-start" } })),
             React.createElement("div", { style: { display: "flex", gap: 8 } },
-                React.createElement("button", { disabled: needsDate, title: needsDate ? "Pick a due date first" : undefined, onClick: () => !needsDate && onSave({ ...task, title, section, notes, priority, due: due.trim() ? duePinned : null, repeat: repeat && canRepeat ? "monthly" : null, repeatDay: repeat && canRepeat ? (task.repeat === "monthly" && task.repeatDay && task.due === duePinned ? task.repeatDay : dueDates[0].getDate()) : null }), style: { ...C.btnPrimary, opacity: needsDate ? 0.35 : 1, cursor: needsDate ? "not-allowed" : "pointer" } }, "Save"),
+                React.createElement("button", { disabled: needsDate, title: needsDate ? "Pick a due date first" : undefined, onClick: () => !needsDate && onSave(build()), style: { ...C.btnPrimary, opacity: needsDate ? 0.35 : 1, cursor: needsDate ? "not-allowed" : "pointer" } }, "Save"),
                 React.createElement("button", { onClick: () => onDelete(task.id), style: C.btnDanger },
                     React.createElement("i", { className: "ti ti-trash", style: { fontSize: 14 }, "aria-hidden": true })))));
 }
@@ -3834,6 +4198,20 @@ function CalendarEventModal({ event, onSave, onDelete, onClose }) {
     const [title, setTitle] = useState(event.title || "");
     const [dayLabel, setDayLabel] = useState(event.dayLabel || "");
     const [timeLabel, setTimeLabel] = useState(event.timeLabel || "");
+    const [loc, setLoc] = useState(event.location || "");
+    // V2.18 — the calendar grid picks the day (and an optional last day for
+    // something that runs several days). The typing box only stays for an old
+    // label the grid can't show.
+    const rangeM = /^(\d{4}-\d{2}-\d{2})\s+to\s+(\d{4}-\d{2}-\d{2})$/.exec((event.dayLabel || "").trim());
+    const pickerOk = !event.dayLabel || event.dayLabel === "Upcoming" || isIsoDate(event.dayLabel) || !!rangeM;
+    const [d1, setD1] = useState(rangeM ? rangeM[1] : (isIsoDate(event.dayLabel) ? event.dayLabel : ""));
+    const [d2, setD2] = useState(rangeM ? rangeM[2] : "");
+    const day = pickerOk ? (d1 ? (d2 && d2 > d1 ? `${d1} to ${d2}` : d1) : "Upcoming") : (dayLabel.trim() || "Upcoming");
+    const save = () => {
+        const { location: _l, ...base } = event;
+        onSave({ ...base, title: title.trim() || event.title, dayLabel: day, timeLabel: timeLabel.trim(), ...(loc.trim() ? { location: loc.trim() } : {}) });
+    };
+    const field = { width: "100%", fontSize: isMobile ? 16 : 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box", fontFamily: "inherit" };
     return (React.createElement("div", { onClick: onClose, style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: isMobile ? "flex-start" : "center", justifyContent: "center", zIndex: 80, padding: isMobile ? "4vh 0 0" : 0, boxSizing: "border-box" } },
         React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: isMobile ? "94%" : 360, maxHeight: "94%", overflowY: "auto", boxSizing: "border-box", background: T.panel, border: T.actionBorder, borderRadius: 6, padding: "1.4rem", boxShadow: "0 8px 24px rgba(0,0,0,0.16)" } },
             React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 } },
@@ -3841,41 +4219,51 @@ function CalendarEventModal({ event, onSave, onDelete, onClose }) {
                 React.createElement("button", { onClick: onClose, style: C.iBtn(isMobile) },
                     React.createElement("i", { className: "ti ti-x", style: { fontSize: 15 } }))),
             React.createElement("div", { style: { marginBottom: 16 } },
-                React.createElement("input", { autoFocus: true, value: title, onChange: e => setTitle(e.target.value), onKeyDown: e => { if (e.key === "Enter")
-                        onSave({ ...event, title: title.trim() || event.title, dayLabel: dayLabel.trim() || "Upcoming", timeLabel: timeLabel.trim() }); }, placeholder: "Event title", style: { width: "100%", fontSize: 15, fontWeight: 600, fontFamily: "inherit", padding: "7px 0 10px", background: "transparent", border: "none", borderBottom: `2px solid ${T.line}`, color: T.ink, outline: "none", boxSizing: "border-box" } })),
+                React.createElement("input", { autoFocus: !isMobile, value: title, onChange: e => setTitle(e.target.value), onKeyDown: e => { if (e.key === "Enter")
+                        save(); }, placeholder: "Event title", style: { width: "100%", fontSize: 15, fontWeight: 600, fontFamily: "inherit", padding: "7px 0 10px", background: "transparent", border: "none", borderBottom: `2px solid ${T.line}`, color: T.ink, outline: "none", boxSizing: "border-box" } })),
             React.createElement("span", { style: C.lbl }, "Day"),
-            React.createElement("div", { style: { marginBottom: 4 } },
-                React.createElement("input", { value: dayLabel, onChange: e => setDayLabel(e.target.value), placeholder: "e.g. Friday, 2026-06-20, Upcoming", style: { width: "100%", fontSize: 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", boxSizing: "border-box" } })),
-            dayLabel && formatDateLabel(dayLabel) !== dayLabel && React.createElement("div", { style: { fontSize: 10.5, color: T.ink3, marginBottom: 10, paddingLeft: 2 } }, formatDateLabel(dayLabel)),
-            dayLabel && formatDateLabel(dayLabel) === dayLabel && React.createElement("div", { style: { marginBottom: 8 } }),
+            pickerOk
+                ? React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: 4 } },
+                    React.createElement("div", { style: { flex: 1, minWidth: 0 } }, React.createElement(DateField, { value: d1, onChange: v => { setD1(v); if (!v || (d2 && d2 <= v))
+                            setD2(""); }, placeholder: "No date yet", ariaLabel: "Event date" })),
+                    d1 && React.createElement("div", { style: { flex: 1, minWidth: 0 } }, React.createElement(DateField, { value: d2, onChange: setD2, placeholder: "Last day (optional)", ariaLabel: "Last day (optional)" })))
+                : React.createElement("div", { style: { marginBottom: 4 } },
+                    React.createElement("input", { value: dayLabel, onChange: e => setDayLabel(e.target.value), placeholder: "e.g. Friday, 2026-06-20, Upcoming", style: field })),
+            React.createElement("div", { style: { fontSize: 11.5, fontWeight: 600, color: T.ink2, marginBottom: 10, paddingLeft: 2, minHeight: 15 } }, day !== "Upcoming" && formatDateLabel(day) !== day ? formatDateLabel(day) : (pickerOk && !d1 ? "No date. It sits under Unscheduled." : "")),
             React.createElement("span", { style: C.lbl }, "Time"),
             React.createElement("div", { style: { marginBottom: 14 } },
                 React.createElement(TimeField, { value: timeLabel, onChange: setTimeLabel, placeholder: "e.g. 2pm, 10:30 to 6", inputStyle: { fontSize: isMobile ? 16 : 13, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none" } })),
+            React.createElement("span", { style: C.lbl }, "Location (optional)"),
+            React.createElement("div", { style: { marginBottom: 16 } },
+                React.createElement("input", { value: loc, onChange: e => setLoc(e.target.value), onKeyDown: e => { if (e.key === "Enter")
+                        save(); }, placeholder: "e.g. Studio, Downtown", list: "ev-locations", maxLength: 120, style: field })),
             React.createElement("div", { style: { display: "flex", gap: 8 } },
-                React.createElement("button", { onClick: () => onSave({ ...event, title: title.trim() || event.title, dayLabel: dayLabel.trim() || "Upcoming", timeLabel: timeLabel.trim() }), style: C.btnPrimary }, "Save"),
+                React.createElement("button", { onClick: save, style: C.btnPrimary }, "Save"),
                 React.createElement("button", { onClick: () => onDelete(event.id), style: C.btnDanger },
                     React.createElement("i", { className: "ti ti-trash", style: { fontSize: 14 }, "aria-hidden": true }))))));
 }
 // ── Widget card shell ──────────────────────────────────────────────────────────
-function WidgetCard({ w, customize, onHide, onToggleSize, onDragStart, onDragOver, onDrop, onDragEnd, isTarget, children }) {
+function WidgetCard({ w, customize, onHide, onToggleSize, onDragStart, onDragOver, onDrop, onDragEnd, isTarget, collapsed, onExpand, children }) {
     const isMobile = useIsMobile();
     const isFocus = w.key === "focus";
-    return React.createElement("div", { draggable: customize, onDragStart: customize ? (() => onDragStart(w.key)) : undefined, onDragOver: customize ? (e => { e.preventDefault(); onDragOver(w.key); }) : undefined, onDrop: customize ? (e => { e.preventDefault(); onDrop(w.key); }) : undefined, onDragEnd: customize ? onDragEnd : undefined, style: {
+    // V2.18 — a card with nothing in it shrinks to its title and a "+".
+    return React.createElement("div", { "data-w": w.key, draggable: customize, onDragStart: customize ? (() => onDragStart(w.key)) : undefined, onDragOver: customize ? (e => { e.preventDefault(); onDragOver(w.key); }) : undefined, onDrop: customize ? (e => { e.preventDefault(); onDrop(w.key); }) : undefined, onDragEnd: customize ? onDragEnd : undefined, style: {
             background: T.panel,
             border: isFocus ? `1.5px solid rgba(0,0,0,0.22)` : T.cardBorder,
             borderRadius: 4,
-            padding: "14px 16px",
-            boxShadow: isFocus ? `0 0 0 2px ${T.red}, 0 3px 8px rgba(0,0,0,0.12)` : T.cardShadow,
+            padding: collapsed ? (isMobile ? "6px 8px 6px 16px" : "7px 10px 7px 16px") : "14px 16px",
+            alignSelf: collapsed ? "start" : undefined,
+            boxShadow: isFocus ? `0 0 0 2px ${T.red}, 0 3px 8px rgba(0,0,0,0.12)` : collapsed ? "none" : T.cardShadow,
             // On mobile the grid only has one column — "span 2" there would just
             // force an extra implicit column and push half the card off-screen,
             // so full-size widgets fall back to span 1 like every other card.
-            gridColumn: (w.size === "full" && !isMobile) ? "span 2" : "span 1",
+            gridColumn: (w.size === "full" && !isMobile && !collapsed) ? "span 2" : "span 1",
             outline: customize ? (isTarget ? `2px solid ${T.red}` : `1px dashed ${T.ink3}88`) : "none",
             outlineOffset: isTarget ? 3 : 0,
             cursor: customize ? "grab" : "default",
             transition: "box-shadow .15s",
         } },
-        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 7, marginBottom: 10 } },
+        React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 7, marginBottom: collapsed ? 0 : 10, opacity: collapsed ? 0.7 : 1 } },
             customize && React.createElement("i", { className: "ti ti-grip-vertical", style: { fontSize: 13, color: T.ink3 }, "aria-hidden": true }),
             React.createElement("span", { style: {
                     display: "inline-flex", alignItems: "center", justifyContent: "center", width: 20, height: 20, borderRadius: 2,
@@ -3886,7 +4274,9 @@ function WidgetCard({ w, customize, onHide, onToggleSize, onDragStart, onDragOve
             customize && React.createElement(React.Fragment, null,
                 React.createElement("button", { onClick: () => onToggleSize(w.key), title: "Toggle width", style: { ...C.iBtn(isMobile), fontSize: 11, padding: "1px 5px" } }, w.size === "full" ? "½" : "□"),
                 React.createElement("button", { onClick: () => onHide(w.key), style: C.iBtn(isMobile) },
-                    React.createElement("i", { className: "ti ti-x", style: { fontSize: 11 }, "aria-hidden": true })))),
+                    React.createElement("i", { className: "ti ti-x", style: { fontSize: 11 }, "aria-hidden": true }))),
+            collapsed && !customize && React.createElement("button", { type: "button", onClick: onExpand, title: `Add to ${WM[w.key].label}`, "aria-label": `Add to ${WM[w.key].label}`, style: { ...C.iBtn(isMobile), color: T.ink } },
+                React.createElement("i", { className: "ti ti-plus", style: { fontSize: 14 }, "aria-hidden": true }))),
         children);
 }
 // ── SettingsView — defined OUTSIDE App so it has a stable reference ──────────
@@ -5051,6 +5441,65 @@ function App() {
         const timer = setTimeout(() => setBillUndo(null), 8000);
         return () => clearTimeout(timer);
     }, [billUndo]);
+    // V2.18 — one short message bar with a single action (Undo, Track). Same
+    // few-second safety net as the bill one above; never saved.
+    const [toast, setToast] = useState(null);
+    useEffect(() => {
+        if (!toast)
+            return;
+        const timer = setTimeout(() => setToast(null), toast.ms || 8000);
+        return () => clearTimeout(timer);
+    }, [toast]);
+    // Which "Done (n)" rows and collapsed cards are open. Not saved.
+    const [openFolds, setOpenFolds] = useState({});
+    const toggleFold = k => setOpenFolds(p => ({ ...p, [k]: !p[k] }));
+    // The tasks a Today card shows. People and Waiting On share one section:
+    // Waiting On gets the items with a waitSince date, People the rest.
+    function sectionTasks(key) {
+        if (key === "waiting")
+            return (plan.people || []).filter(t => t.waitSince);
+        if (key === "people")
+            return (plan.people || []).filter(t => !t.waitSince);
+        return plan[key] || [];
+    }
+    // Copy the plan, let `fn` change the copy, save it.
+    function planWith(fn) {
+        setPlan(prev => {
+            const n = empty();
+            SECS.forEach(s => { n[s.key] = [...(prev[s.key] || [])]; });
+            fn(n);
+            return n;
+        });
+    }
+    // Puts a task back exactly as given: out of wherever it is now, into its own section.
+    function putTask(task) {
+        planWith(n => {
+            SECS.forEach(s => { n[s.key] = n[s.key].filter(t => t.id !== task.id); });
+            n[task.section] = [...(n[task.section] || []), task];
+        });
+    }
+    function removeTaskById(id) {
+        planWith(n => { SECS.forEach(s => { n[s.key] = n[s.key].filter(t => t.id !== id); }); });
+    }
+    // Tap the priority chip on a row: Low, Medium, High, and round again.
+    function cyclePriority(task) {
+        planWith(n => { SECS.forEach(s => { n[s.key] = n[s.key].map(t => t.id === task.id ? { ...t, priority: PRIORITY_CYCLE[t.priority] || "medium" } : t); }); });
+    }
+    // Waiting On: something owed to you (a payment, a reply). Filed under
+    // People with the day the waiting started.
+    function addWaiting(title) {
+        const t = (title || "").trim();
+        if (!t)
+            return;
+        planWith(n => { n.people = [...n.people, mk(t, "people", { waitSince: toISODate(new Date()) })]; });
+        setTaskDraftInput(prev => ({ ...prev, waiting: "" }));
+    }
+    function followUpOn(task) {
+        const due = isoAddDays(toISODate(new Date()), 1);
+        const item = mk("Follow up: " + task.title, "doFirst", { due });
+        planWith(n => { n.doFirst = [...n.doFirst, item]; });
+        setToast({ msg: `Follow-up reminder set for ${shortDueLabel(due)}.`, label: "Undo", run: () => removeTaskById(item.id) });
+    }
     function undoBill() {
         const u = billUndo;
         if (!u)
@@ -5222,6 +5671,9 @@ function App() {
     const [calDraftTitle, setCalDraftTitle] = useState("");
     const [calDraftDay, setCalDraftDay] = useState("");
     const [calDraftTime, setCalDraftTime] = useState("");
+    // V2.18 — optional last day (for something that runs several days) and place.
+    const [calDraftEnd, setCalDraftEnd] = useState("");
+    const [calDraftLoc, setCalDraftLoc] = useState("");
     // ── Auto-save whenever any persisted state changes ────────────────────────
     useEffect(() => {
         saveAppState({
@@ -5303,16 +5755,38 @@ function App() {
     // ── Manual add/edit helpers ───────────────────────────────────────────────
     // Add a new task directly to a Today section
     function addTaskToSection(section, title, extra) {
-        const t = title.trim();
-        if (!t)
+        const typed = title.trim();
+        if (!typed)
             return;
-        setPlan(prev => {
-            const n = empty();
-            SECS.forEach(s => { n[s.key] = [...prev[s.key]]; });
-            n[section] = [...n[section], mk(t, section, extra && typeof extra === "object" ? extra : {})];
-            return n;
-        });
+        const x = extra && typeof extra === "object" ? { ...extra } : {};
+        // V2.18 — a date written in the title ("send invoice friday") becomes
+        // the due date. Today stays where it was typed; a later day goes to
+        // Reminders. Either way there's an Undo that puts it back as typed.
+        const found = extractDateFromTitle(typed);
+        let dest = section, t = typed;
+        if (found) {
+            t = found.title;
+            x.due = found.iso;
+            if (section === "doFirst")
+                x.repeatDay = x.repeat === "monthly" ? parseInt(found.iso.slice(8, 10)) : null;
+            else if (found.iso > toISODate(new Date()))
+                dest = "doFirst";
+        }
+        const item = mk(t, dest, x);
+        planWith(n => { n[dest] = [...n[dest], item]; });
         setTaskDraftInput(prev => ({ ...prev, [section]: "", [section + "__due"]: undefined, [section + "__rep"]: false, [section + "__need"]: false }));
+        if (found) {
+            const asTyped = section === "doFirst" ? null : mk(typed, section, extra && typeof extra === "object" ? extra : {});
+            const dueToday = found.iso === toISODate(new Date());
+            setToast({
+                msg: dest !== section ? `Due ${shortDueLabel(found.iso)}. Moved to Reminders.` : dueToday ? "Marked due today." : `Due ${shortDueLabel(found.iso)}.`,
+                label: asTyped ? "Undo" : null,
+                run: asTyped ? (() => planWith(n => {
+                    SECS.forEach(s => { n[s.key] = n[s.key].filter(k => k.id !== item.id); });
+                    n[section] = [...n[section], asTyped];
+                })) : null,
+            });
+        }
     }
     // Idea edit/delete from modal
     function saveIdeaEdit(updated) {
@@ -5554,7 +6028,11 @@ function App() {
         // Inbox. Week and Month still send an undated event to the Inbox.
         const typedDay = calDraftDay.trim() || (calMode === "day" ? toISODate(new Date()) : "");
         const pinnedDay = pinDayLabel(typedDay);
-        setCalendarEvents(prev => [...prev, { id: uid(), title, dayLabel: pinnedDay || "Upcoming", timeLabel: calDraftTime.trim(), raw: "" }]);
+        // V2.18 — a last day after the first makes it a multi-day event.
+        const dayLabel = isIsoDate(pinnedDay) && isIsoDate(calDraftEnd) && calDraftEnd > pinnedDay ? `${pinnedDay} to ${calDraftEnd}` : (pinnedDay || "Upcoming");
+        setCalendarEvents(prev => [...prev, { id: uid(), title, dayLabel, timeLabel: calDraftTime.trim(), raw: "", ...(calDraftLoc.trim() ? { location: calDraftLoc.trim() } : {}) }]);
+        setCalDraftEnd("");
+        setCalDraftLoc("");
         setCalDraftTitle("");
         // Round 13: stay on the day the event was just added to. calDraftDay
         // doubles as the selected day, so clearing it here used to bounce the
@@ -5586,11 +6064,30 @@ function App() {
             return;
         }
         setPlan(prev => { const n = empty(); SECS.forEach(s => { n[s.key] = prev[s.key].map(t => t.id === id ? { ...t, done: !t.done } : t); }); return n; });
+        // V2.18 — finishing an invoice task offers to track the payment in
+        // Waiting On. ("Pay ..." is money going out, so it doesn't ask.)
+        if (cur && !cur.done && !cur.waitSince && /\binvoice\b/i.test(cur.title) && !/^\s*pay\b/i.test(cur.title)) {
+            const waitTitle = paymentTitleFromInvoice(cur.title);
+            setToast({ msg: "Invoice done. Track the payment?", label: "Track", ms: 12000, run: () => {
+                    planWith(n => { n.people = [...n.people, mk(waitTitle, "people", { waitSince: toISODate(new Date()) })]; });
+                    setToast({ msg: `Added to Waiting On: ${waitTitle}`, label: null, run: null, ms: 4000 });
+                } });
+        }
     }
     // V2.17: an edited task stays where it is in its section (it used to jump
     // to the end of the array, which would undo a hand-arranged order). Only a
     // task that changes section is appended, and it drops its arranged mark.
-    function saveTask(u) {
+    function saveTask(u0) {
+        let u = u0;
+        const before = SECS.flatMap(s => plan[s.key] || []).find(t => t.id === u0.id);
+        // V2.18 — a Waiting On item always lives under People.
+        if (u.waitSince && u.section !== "people")
+            u = { ...u, section: "people" };
+        // V2.18 — a due date later than today means it isn't today's: it moves
+        // to Reminders (with an Undo). Due today stays right where it is.
+        const dueDates = u.due ? resolveToDate(u.due) : [];
+        if (dueDates.length === 1 && toISODate(dueDates[0]) > toISODate(new Date()) && u.section !== "doFirst" && !u.waitSince)
+            u = { ...u, section: "doFirst" };
         setPlan(prev => {
             const n = empty();
             let inPlace = false;
@@ -5606,6 +6103,8 @@ function App() {
             return n;
         });
         setModal(null);
+        if (before && before.section !== "doFirst" && u.section === "doFirst")
+            setToast({ msg: `Moved to Reminders for ${shortDueLabel(u.due)}.`, label: "Undo", run: () => putTask(before) });
     }
     // ── V2.17: drag to reorder ──────────────────────────────────────────────
     const reorder = useReorder();
@@ -5616,11 +6115,17 @@ function App() {
             handle: React.createElement(ReorderHandle, { onStart: e => reorder.start(e, group, id, onMove), style: handleStyle }),
         };
     }
-    // Dropping a task writes the order you see back into the section and marks
-    // it as arranged by hand, so it stops re-sorting by priority.
+    // A hidden handle, so a row that can't be dragged still lines up with the
+    // rows around it that can.
+    function dragSpacer(handleStyle) {
+        return { handle: React.createElement(ReorderHandle, { onStart: () => { }, style: { ...handleStyle, visibility: "hidden", pointerEvents: "none" } }) };
+    }
+    // Dropping a task saves the new order. Rows only trade places with others
+    // of the same priority (see the drag groups), so the section still reads
+    // High, then Medium, then Low.
     function reorderTask(key, fromId, toId, after) {
         setPlan(prev => {
-            const moved = moveInList(orderTasks(prev[key] || [], false), fromId, toId, after).map(t => t.mo ? t : { ...t, mo: 1 });
+            const moved = moveInList(prev[key] || [], fromId, toId, after);
             const n = empty();
             SECS.forEach(s => { n[s.key] = s.key === key ? moved : [...prev[s.key]]; });
             return n;
@@ -5757,13 +6262,14 @@ function App() {
             const sTitle = taskDraftInput.sched__title || "";
             const sDay = /^\d{4}-\d{2}-\d{2}$/.test(taskDraftInput.sched__day || "") ? taskDraftInput.sched__day : toISODate(new Date());
             const sTime = taskDraftInput.sched__time || "";
+            const sLoc = taskDraftInput.sched__loc || "";
             const setS = patch => setTaskDraftInput(prev => ({ ...prev, ...patch }));
             const addQuickEvent = () => {
                 const t = sTitle.trim();
                 if (!t)
                     return;
-                setCalendarEvents(prev => [...prev, { id: uid(), title: t, dayLabel: sDay, timeLabel: sTime.trim(), raw: "" }]);
-                setS({ sched__open: false, sched__title: "", sched__day: "", sched__time: "", sched__added: `Added to ${shortDueLabel(sDay)}` });
+                setCalendarEvents(prev => [...prev, { id: uid(), title: t, dayLabel: sDay, timeLabel: sTime.trim(), raw: "", ...(sLoc.trim() ? { location: sLoc.trim() } : {}) }]);
+                setS({ sched__open: false, sched__title: "", sched__day: "", sched__time: "", sched__loc: "", sched__added: `Added to ${shortDueLabel(sDay)}` });
             };
             const sField = { fontSize: isMobile ? 16 : 12, padding: "5px 9px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", fontFamily: "inherit", boxSizing: "border-box", minWidth: 0 };
             const onEnter = e => { if (e.key === "Enter") {
@@ -5773,8 +6279,9 @@ function App() {
             const viewLink = React.createElement(React.Fragment, null,
                 sOpen && React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10, alignItems: "center" } },
                     React.createElement("input", { autoFocus: true, value: sTitle, onChange: e => setS({ sched__title: e.target.value }), onKeyDown: onEnter, placeholder: "Event title\u2026", style: { ...sField, flex: "1 1 100%" } }),
-                    React.createElement("input", { type: "date", value: sDay, onChange: e => setS({ sched__day: e.target.value }), "aria-label": "Event date", title: "Date", style: { ...sField, flex: "1 1 120px", padding: "4px 6px" } }),
+                    React.createElement("div", { style: { flex: "1 1 120px", minWidth: 0 } }, React.createElement(DateField, { value: sDay, onChange: v => setS({ sched__day: v }), ariaLabel: "Event date", clearable: false, style: { fontSize: isMobile ? 16 : 12, padding: isMobile ? "8px 9px" : "5px 9px" } })),
                     React.createElement(TimeField, { value: sTime, onChange: v => setS({ sched__time: v }), onKeyDown: onEnter, placeholder: "Time (2pm)", ariaLabel: "Event time", inputStyle: sField, wrapStyle: { flex: "1 1 110px" } }),
+                    React.createElement("input", { value: sLoc, onChange: e => setS({ sched__loc: e.target.value }), onKeyDown: onEnter, placeholder: "Location (optional)", "aria-label": "Location", list: "ev-locations", maxLength: 120, style: { ...sField, flex: "1 1 130px" } }),
                     React.createElement("button", { onClick: addQuickEvent, disabled: !sTitle.trim(), style: { flexShrink: 0, padding: isMobile ? "8px 14px" : "5px 11px", borderRadius: 3, cursor: sTitle.trim() ? "pointer" : "default", fontSize: 11, fontWeight: 700, background: T.ink, border: "none", color: "#FFFFFF", opacity: sTitle.trim() ? 1 : 0.35 } }, "Add")),
                 React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 } },
                     React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 } },
@@ -5792,7 +6299,7 @@ function App() {
                         return (React.createElement("div", { key: `${ev.id}-${diff}`, style: { display: "flex", alignItems: "baseline", gap: 10, padding: "5px 0", borderBottom: `1px dashed ${T.lineSoft}` } },
                             React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 10, color: diff === 0 ? T.red : T.ink3, letterSpacing: "0.06em", minWidth: 62, flexShrink: 0 } }, dayWord),
                             ev.timeLabel && React.createElement("span", { style: { fontSize: 10, color: T.ink3, flexShrink: 0 } }, ev.timeLabel),
-                            React.createElement("span", { style: { fontSize: 12.5, color: T.ink, fontWeight: diff === 0 ? 600 : 400 } }, ev.title)));
+                            React.createElement("span", { style: { fontSize: 12.5, color: T.ink, fontWeight: diff === 0 ? 600 : 400, minWidth: 0 } }, ev.title, ev.location && React.createElement("span", { style: { color: T.ink3, fontWeight: 400 } }, " \u00B7 " + ev.location))));
                     }),
                     unplacedStrip.map(ev => (React.createElement("div", { key: ev.id, style: { display: "flex", alignItems: "baseline", gap: 10, padding: "5px 0", borderBottom: `1px dashed ${T.lineSoft}` } },
                         React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 10, color: T.ink3, letterSpacing: "0.06em", minWidth: 62, flexShrink: 0 } }, "UPCOMING"),
@@ -5828,10 +6335,24 @@ function App() {
         // nothing saved has to move): sorted by soonest due instead of priority,
         // with a date field and a Monthly toggle on the add row.
         const isReminders = key === "doFirst";
-        const tasks = orderTasks(plan[key] || [], isReminders);
-        // V2.17 — drag to arrange. Not in Reminders (those go by date) and not
-        // while customizing the layout (the whole card is what drags then).
-        const canDrag = !isReminders && !customize && tasks.filter(t => !t.done).length > 1;
+        // V2.18 — Waiting On shows the People items that carry a waitSince
+        // date, longest wait first; People shows the rest.
+        const isWaiting = key === "waiting";
+        const src = sectionTasks(key);
+        const tasks = isWaiting
+            ? [...src].sort((a, b) => a.done !== b.done ? (a.done ? 1 : -1) : String(a.waitSince).localeCompare(String(b.waitSince)))
+            : orderTasks(src, isReminders);
+        // V2.18 — finished items fold into a "Done (n)" row.
+        const openTasks = tasks.filter(t => !t.done), doneList = tasks.filter(t => t.done);
+        const foldOpen = !!openFolds["done:" + key];
+        // Drag to arrange, among rows of the same priority (V2.18: priority
+        // always wins). Not in Reminders or Waiting On (those go by date) and
+        // not while customizing the layout (the whole card is what drags then).
+        const tier = t => PRIORITY_RANK[t.priority] ?? 1;
+        const tierCount = {};
+        openTasks.forEach(t => { tierCount[tier(t)] = (tierCount[tier(t)] || 0) + 1; });
+        const canDrag = t => !isReminders && !isWaiting && !customize && !t.done && tierCount[tier(t)] > 1;
+        const anyDrag = openTasks.some(canDrag);
         const dueDraft = isReminders ? (taskDraftInput[key + "__due"] ?? toISODate(new Date())) : "";
         const repDraft = isReminders && !!taskDraftInput[key + "__rep"];
         const secExtra = isReminders && /^\d{4}-\d{2}-\d{2}$/.test(dueDraft) ? { due: dueDraft, repeat: repDraft ? "monthly" : null, repeatDay: repDraft ? parseInt(dueDraft.slice(8, 10)) : null } : undefined;
@@ -5841,12 +6362,14 @@ function App() {
             creative: "No making work yet.",
             lifeStuff: "Life admin is clear.",
             people: "No one to reach out to.",
+            waiting: "Nothing you're waiting on. Add a payment or a reply you're owed.",
             later: "Nothing parked.",
         };
         const secDraft = taskDraftInput[key] || "";
-        const setSecDraft = v => setTaskDraftInput(p => ({ ...p, [key]: v }));
         const needHint = isReminders && !!taskDraftInput[key + "__need"] && !secExtra;
         const submitDraft = () => {
+            if (isWaiting)
+                return addWaiting(secDraft);
             if (isReminders && !secExtra) {
                 if (secDraft.trim())
                     setTaskDraftInput(p => ({ ...p, [key + "__need"]: true }));
@@ -5854,22 +6377,29 @@ function App() {
             }
             addTaskToSection(key, secDraft, secExtra);
         };
-        const placeholder = key === "focus" ? "Add focus item…" : isReminders ? "Add a reminder…" : "Add task…";
+        const placeholder = key === "focus" ? "Add focus item\u2026" : isReminders ? "Add a reminder\u2026" : isWaiting ? "Who or what are you waiting on\u2026" : "Add task\u2026";
+        const row = t => React.createElement(TaskRow, { key: t.id, task: t, onToggle: toggleTask, onEdit: setModal, leadDue: isReminders, waiting: isWaiting, onFollowUp: isWaiting ? followUpOn : undefined, onPriority: cyclePriority, drag: canDrag(t) ? dragFor("task:" + key + ":" + tier(t), t.id, (a, b, after) => reorderTask(key, a, b, after)) : (anyDrag ? dragSpacer() : undefined) });
         return (React.createElement(React.Fragment, null,
             tasks.length === 0 && React.createElement("div", { style: { fontSize: 11, color: T.ink3, padding: "4px 0 6px" } }, EMPTY_MSG[key] || "Nothing here."),
-            tasks.map(t => React.createElement(TaskRow, { key: t.id, task: t, onToggle: toggleTask, onEdit: setModal, leadDue: isReminders, drag: canDrag && !t.done ? dragFor("task:" + key, t.id, (a, b, after) => reorderTask(key, a, b, after)) : undefined })),
+            openTasks.map(row),
+            doneList.length > 0 && React.createElement(DoneFold, { count: doneList.length, open: foldOpen, onToggle: () => toggleFold("done:" + key) }),
+            foldOpen && doneList.map(row),
             React.createElement("div", { style: { display: "flex", gap: 6, marginTop: tasks.length > 0 ? 8 : 2, flexWrap: isReminders ? "wrap" : "nowrap", alignItems: "center" } },
-                React.createElement("input", { value: secDraft, onChange: e => setTaskDraftInput(p => ({ ...p, [key]: e.target.value })), onKeyDown: e => { if (e.key === "Enter") {
+                React.createElement("input", { autoFocus: tasks.length === 0 && !!openFolds["add:" + key], value: secDraft, onChange: e => setTaskDraftInput(p => ({ ...p, [key]: e.target.value })), onKeyDown: e => { if (e.key === "Enter") {
                         e.preventDefault();
                         submitDraft();
                     } }, placeholder: placeholder, style: { flex: isReminders && isMobile ? "1 1 100%" : 1, minWidth: 0, fontSize: 12, padding: "5px 9px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none" } }),
                 needHint && React.createElement("div", { style: { order: 9, flexBasis: "100%", fontSize: 11, fontWeight: 600, color: T.red } }, "Pick a due date. A reminder needs one."),
-                isReminders && React.createElement("input", { type: "date", value: dueDraft, onChange: e => setTaskDraftInput(p => ({ ...p, [key + "__due"]: e.target.value })), title: "Due date", "aria-label": "Due date", style: { flexShrink: 0, width: isMobile ? 150 : 128, fontSize: isMobile ? 16 : 11.5, padding: "4px 6px", background: T.panelAlt, border: `1.5px solid ${needHint ? T.red : T.lineSoft}`, borderRadius: 3, color: dueDraft ? T.ink : T.ink3, outline: "none", fontFamily: "inherit", boxSizing: "border-box" } }),
+                isReminders && React.createElement("div", { style: { flexShrink: 0, width: isMobile ? 158 : 134 } }, React.createElement(DateField, { value: dueDraft, onChange: v => setTaskDraftInput(p => ({ ...p, [key + "__due"]: v || undefined })), ariaLabel: "Due date", invalid: needHint, clearable: false, style: { fontSize: isMobile ? 15 : 11.5, padding: isMobile ? "8px 8px" : "4px 7px" } })),
                 isReminders && dueDraft && React.createElement("button", { type: "button", onClick: () => setTaskDraftInput(p => ({ ...p, [key + "__rep"]: !p[key + "__rep"] })), title: "Repeat every month (bills)", style: { flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 4, padding: isMobile ? "8px 10px" : "4px 8px", borderRadius: 3, cursor: "pointer", fontSize: 10.5, fontWeight: 700, background: repDraft ? T.ink : "transparent", color: repDraft ? "#FFFFFF" : T.ink3, border: `1.5px solid ${repDraft ? T.ink : T.lineSoft}` } },
                     React.createElement("i", { className: "ti ti-repeat", style: { fontSize: 12 }, "aria-hidden": true }),
                     "Monthly"),
                 secDraft.trim() && React.createElement("button", { onClick: submitDraft, style: { padding: "5px 11px", borderRadius: 3, cursor: "pointer", fontSize: 11, fontWeight: 700, background: T.ink, border: "none", color: "#FFFFFF" } }, "Add"))));
     }
+    // V2.18 — which task cards hold tasks (the rest are schedule, projects...).
+    const TASK_WIDGET_KEYS = ["doFirst", "creative", "lifeStuff", "people", "waiting", "later"];
+    // A task card with nothing in it shows as just its title and a "+".
+    const isCollapsedCard = k => !customize && TASK_WIDGET_KEYS.includes(k) && sectionTasks(k).length === 0 && !openFolds["add:" + k] && !(taskDraftInput[k] || "").trim();
     const canvasWidgets = widgets.filter(w => w.visible);
     const hiddenWidgets = customize ? widgets.filter(w => !w.visible) : [];
     const missingExtras = EXTRAS.filter(k => !widgets.find(w => w.key === k));
@@ -5896,6 +6426,28 @@ function App() {
                 icon && React.createElement("i", { className: `ti ${icon}`, style: { fontSize: 12, color: T.ink3 }, "aria-hidden": true }),
                 right && React.createElement("span", { style: { marginLeft: "auto" } }, right)));
         }
+        // ── V2.18: the day at a glance ───────────────────────────────────────────
+        // One line under the headline: what's in focus, what's due, the next
+        // thing on the calendar, what you're waiting on. Each part jumps to it.
+        const gToday = toISODate(new Date());
+        const gJump = k => { const el = document.querySelector(`[data-w="${k}"]`); if (el)
+            el.scrollIntoView({ behavior: "smooth", block: "center" }); };
+        const gFocus = (plan.focus || []).filter(t => !t.done).length;
+        const gDue = allTasks.filter(t => { if (t.done || !t.due)
+            return false; const d = resolveToDate(t.due); return d.length > 0 && toISODate(d[0]) <= gToday; }).length;
+        const gNext = stripItems[0];
+        const gWaiting = (plan.people || []).filter(t => t.waitSince && !t.done).length;
+        const gParts = [
+            gFocus > 0 && { k: "f", text: `${gFocus} in focus`, on: () => gJump("focus") },
+            gDue > 0 && { k: "d", text: `${gDue} due today`, red: true, on: () => gJump("doFirst") },
+            gNext && { k: "n", text: `${gNext.diff === 0 ? "" : gNext.diff === 1 ? "Tomorrow: " : gNext.date.toLocaleDateString("en-US", { weekday: "short" }) + ": "}${gNext.ev.title}${gNext.ev.timeLabel ? " " + gNext.ev.timeLabel : ""}${gNext.ev.location ? ", " + gNext.ev.location : ""}`, on: () => setTab("calendar") },
+            gWaiting > 0 && { k: "w", text: `${gWaiting} waiting on`, on: () => gJump("waiting") },
+        ].filter(Boolean);
+        const glanceLine = React.createElement("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", columnGap: 4, rowGap: 2, marginBottom: 12 } }, gParts.length === 0
+            ? React.createElement("span", { style: { fontSize: 12.5, color: T.ink3 } }, "Nothing on the board yet.")
+            : gParts.map((p, i) => React.createElement(React.Fragment, { key: p.k },
+                i > 0 && React.createElement("span", { "aria-hidden": true, style: { color: T.red, fontWeight: 900, padding: "0 3px" } }, "\u00B7"),
+                React.createElement("button", { type: "button", onClick: p.on, style: { background: "none", border: "none", padding: isMobile ? "6px 0" : "1px 0", cursor: "pointer", fontFamily: "inherit", fontSize: 12.5, fontWeight: 700, color: p.red ? T.red : T.ink, textAlign: "left", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, p.text))));
         return (React.createElement("div", { "data-tour": "today-page", style: { padding: "1.4rem 1.6rem" } },
             // Backup reminder — shows once a week's gone by without a backup on
             // this device (see isBackupDue). "Later" snoozes it two days.
@@ -5917,23 +6469,16 @@ function App() {
             React.createElement("div", { style: { marginBottom: 18, paddingBottom: 16, borderBottom: `2px solid ${T.line}` } },
                 React.createElement("div", { style: { display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" } },
                     React.createElement("div", { style: { flex: 1, minWidth: 220 } },
-                        React.createElement("div", { style: { fontSize: 10, color: T.ink3, marginBottom: 6, letterSpacing: "0.1em", textTransform: "uppercase", fontWeight: 700 } }, todayStr),
                         React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 400, fontSize: 38, textTransform: "uppercase", color: T.ink, lineHeight: 0.9, letterSpacing: "0", marginBottom: 12 } },
                             "YOUR DAY,",
                             React.createElement("br", null),
-                            React.createElement("span", { style: { color: T.red } }, "ORGANIZED."))),
+                            React.createElement("span", { style: { color: T.red } }, "ORGANIZED.")),
+                        glanceLine),
                     React.createElement(TodayClock, null)),
                 React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" } },
-                    React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" } },
-                        React.createElement("span", { style: { fontSize: 9, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.1em", color: T.ink3, marginRight: 2 } }, "Mode"),
-                        Object.entries(PRESETS).map(([k, p]) => {
-                            const on = activePreset === k;
-                            return React.createElement("button", { key: k, onClick: () => applyPreset(k), style: { display: "flex", alignItems: "center", gap: 4, padding: "4px 10px", borderRadius: 3, cursor: "pointer", fontSize: 11, fontWeight: on ? 700 : 400, border: on ? `1.5px solid ${T.ink}` : `1.5px solid ${T.lineSoft}`, background: on ? T.ink : "transparent", color: on ? "#FFFFFF" : T.ink2, transition: "all .12s" } },
-                                React.createElement("i", { className: `ti ${p.icon}`, style: { fontSize: 11 }, "aria-hidden": true }),
-                                p.label);
-                        })),
+                    // V2.18 — the Mode row (Balanced / Creative / Admin day) is gone.
                     (React.createElement(React.Fragment, null,
-                        React.createElement("div", { style: { marginLeft: "auto", width: 1, height: 18, background: T.lineSoft } }),
+                        React.createElement("div", { style: { marginLeft: "auto" } }),
                         doneTasks.length > 0 && (React.createElement("button", { onClick: clearCompleted, style: { display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, color: T.ink2, background: "transparent", border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, padding: "3px 9px", cursor: "pointer", fontWeight: 600 } },
                             React.createElement("i", { className: "ti ti-circle-check", style: { fontSize: 10 }, "aria-hidden": true }),
                             "Clear done")),
@@ -5941,26 +6486,47 @@ function App() {
                             React.createElement("i", { className: `ti ${customize ? "ti-check" : "ti-layout-grid"}`, style: { fontSize: 12 }, "aria-hidden": true })))))),
             (React.createElement(React.Fragment, null,
                 (() => {
-                    const focusTasks = orderTasks(plan.focus || [], false);
-                    const focusCanDrag = focusTasks.filter(t => !t.done).length > 1;
-                    const focusDrag = Object.fromEntries(focusTasks.map(t => [t.id, focusCanDrag && !t.done ? dragFor("focus-card", t.id, (a, b, after) => reorderTask("focus", a, b, after), { alignSelf: "center" }) : null]));
-                    const focusDraft = taskDraftInput["focus"] || "";
-                    const hasActiveFocus = focusTasks.some(t => !t.done);
-                    return (React.createElement("div", { style: { marginBottom: 12, padding: "13px 14px", background: T.panel, border: `1.5px solid rgba(0,0,0,0.18)`, borderRadius: 4, boxShadow: `0 0 0 2px ${T.red}, ${T.actionShadow}` } },
-                        React.createElement(CardHead, { num: 1, label: "Today's Focus", icon: "ti-crosshair" }),
-                        React.createElement("hr", { style: { border: "none", borderTop: `1px dashed ${T.lineSoft}`, margin: "0 0 10px" } }),
-                        focusTasks.length === 0 ? (React.createElement("div", { style: { fontSize: 12, color: T.ink3, padding: "4px 0 8px" } }, "No focus set yet. Add one thing that would make today a win.")) : (React.createElement(React.Fragment, null,
-                            focusTasks.map((task, idx) => (React.createElement("div", { key: task.id, ...(focusDrag[task.id] ? focusDrag[task.id].rowProps : {}), style: { display: "flex", gap: 12, alignItems: "flex-start", padding: "10px 0", borderBottom: idx < focusTasks.length - 1 ? `1px dashed ${T.lineSoft}` : "none", ...(focusDrag[task.id] ? focusDrag[task.id].rowStyle : {}) } },
+                    // V2.18 — priority always wins here too; finished items fold away.
+                    const focusAll = orderTasks(plan.focus || [], false);
+                    const focusTasks = focusAll.filter(t => !t.done);
+                    const focusDone = focusAll.filter(t => t.done);
+                    const focusFoldOpen = !!openFolds["done:focus"];
+                    const focusTier = t => PRIORITY_RANK[t.priority] ?? 1;
+                    const focusTierCount = {};
+                    focusTasks.forEach(t => { focusTierCount[focusTier(t)] = (focusTierCount[focusTier(t)] || 0) + 1; });
+                    const focusAnyDrag = focusTasks.some(t => focusTierCount[focusTier(t)] > 1);
+                    const focusDrag = Object.fromEntries(focusAll.map(t => [t.id, !t.done && focusTierCount[focusTier(t)] > 1 ? dragFor("focus-card:" + focusTier(t), t.id, (a, b, after) => reorderTask("focus", a, b, after), { alignSelf: "center" }) : (focusAnyDrag ? dragSpacer({ alignSelf: "center" }) : null)]));
+                    const focusTodayIso = toISODate(new Date());
+                    const focusRow = (task, idx, list) => (React.createElement("div", { key: task.id, ...(focusDrag[task.id] ? focusDrag[task.id].rowProps : {}), style: { display: "flex", gap: 12, alignItems: "flex-start", padding: "10px 0", borderBottom: idx < list.length - 1 ? `1px dashed ${T.lineSoft}` : "none", ...(focusDrag[task.id] ? focusDrag[task.id].rowStyle : {}) } },
                                 focusDrag[task.id] && focusDrag[task.id].handle,
-                                React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontSize: 22, fontWeight: 900, color: task.done ? T.lineSoft : T.red, width: 22, flexShrink: 0, lineHeight: 1.1 } }, idx + 1),
+                                React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontSize: 22, fontWeight: 900, color: task.done ? T.lineSoft : T.red, width: 22, flexShrink: 0, lineHeight: 1.1 } }, task.done ? "\u2713" : idx + 1),
                                 React.createElement("div", { style: { flex: 1, minWidth: 0 } },
-                                    React.createElement("div", { style: { fontSize: 15, fontWeight: 600, color: task.done ? T.ink3 : T.ink, textDecoration: task.done ? "line-through" : "none", lineHeight: 1.4 } }, task.title),
-                                    task.notes && !task.done && React.createElement("div", { style: { fontSize: 11, color: T.ink3, marginTop: 3, lineHeight: 1.4 } }, task.notes),
+                                    React.createElement("div", { style: { fontSize: 15, fontWeight: 600, color: task.done ? T.ink3 : T.ink, textDecoration: task.done ? "line-through" : "none", lineHeight: 1.4 } }, task.title, task.notes && React.createElement(NoteMark, { note: task.notes, big: true })),
+                                    (() => {
+                                        // V2.18 — a due date shows here now (it used to be saved but never shown).
+                                        const prio = isMobile && !task.done && React.createElement("button", { type: "button", onClick: () => cyclePriority(task), title: "Tap to change priority", "aria-label": `Priority: ${task.priority}. Tap to change.`, style: { fontSize: 9.5, padding: "5px 8px", marginLeft: task.priority === "high" ? 0 : -8, borderRadius: 2, fontWeight: 700, fontFamily: "inherit", cursor: "pointer", ...priChip(task.priority) } }, task.priority);
+                                        if (!task.due || task.done)
+                                            return prio ? React.createElement("div", { style: { marginTop: 2 } }, prio) : null;
+                                        const dd = resolveToDate(task.due);
+                                        const iso = dd.length === 1 ? toISODate(dd[0]) : "";
+                                        const over = isPastEvent({ dayLabel: task.due }), today = iso === focusTodayIso;
+                                        return React.createElement("div", { style: { marginTop: isMobile ? 2 : 4, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } }, prio, React.createElement("span", { style: { fontSize: 10, fontWeight: 700, whiteSpace: "nowrap", padding: "1px 6px", borderRadius: 2, color: over ? "#fff" : today ? T.red : T.ink3, background: over ? T.red : today ? "transparent" : T.panelAlt, border: today && !over ? `1px solid ${T.red}` : "1px solid transparent" } }, over ? "Overdue: " + shortDueLabel(task.due) : today ? "Due today" : "Due " + shortDueLabel(task.due)));
+                                    })(),
                                     task.rolledFrom && !task.done && React.createElement("div", { style: { fontSize: 10, color: T.red, marginTop: 2, fontWeight: 600 } }, "\u21A9 rolled")),
                                 React.createElement("div", { style: { display: "flex", gap: 5, flexShrink: 0, alignItems: "center", paddingTop: 3 } },
+                                    !isMobile && !task.done && React.createElement("button", { type: "button", onClick: () => cyclePriority(task), title: "Tap to change priority", "aria-label": `Priority: ${task.priority}. Tap to change.`, style: { fontSize: 9, padding: "2px 6px", borderRadius: 2, flexShrink: 0, fontWeight: 700, fontFamily: "inherit", cursor: "pointer", ...priChip(task.priority) } }, task.priority),
                                     React.createElement(Checkbox, { done: task.done, onToggle: () => toggleTask(task.id) }),
                                     React.createElement("button", { onClick: () => setModal(task), style: C.iBtn(isMobile) },
-                                        React.createElement("i", { className: "ti ti-dots", style: { fontSize: 14 }, "aria-hidden": true })))))),
+                                        React.createElement("i", { className: "ti ti-dots", style: { fontSize: 14 }, "aria-hidden": true })))));
+                    const focusDraft = taskDraftInput["focus"] || "";
+                    const hasActiveFocus = focusTasks.some(t => !t.done);
+                    return (React.createElement("div", { "data-w": "focus", style: { marginBottom: 12, padding: "13px 14px", background: T.panel, border: `1.5px solid rgba(0,0,0,0.18)`, borderRadius: 4, boxShadow: `0 0 0 2px ${T.red}, ${T.actionShadow}` } },
+                        React.createElement(CardHead, { num: 1, label: "Today's Focus", icon: "ti-crosshair" }),
+                        React.createElement("hr", { style: { border: "none", borderTop: `1px dashed ${T.lineSoft}`, margin: "0 0 10px" } }),
+                        focusAll.length === 0 ? (React.createElement("div", { style: { fontSize: 12, color: T.ink3, padding: "4px 0 8px" } }, "No focus set yet. Add one thing that would make today a win.")) : (React.createElement(React.Fragment, null,
+                            focusTasks.map(focusRow),
+                            focusDone.length > 0 && React.createElement(DoneFold, { count: focusDone.length, open: focusFoldOpen, onToggle: () => toggleFold("done:focus") }),
+                            focusFoldOpen && focusDone.map(focusRow),
                             hasActiveFocus && (React.createElement("div", { style: { fontSize: 11, color: T.ink3, fontWeight: 600, marginTop: 10, paddingTop: 8, borderTop: `1px dashed ${T.lineSoft}` } }, "Everything else is secondary.")))),
                         React.createElement("div", { style: { display: "flex", gap: 7, marginTop: 12 } },
                             React.createElement("input", { value: focusDraft, onChange: e => setTaskDraftInput(p => ({ ...p, focus: e.target.value })), onKeyDown: e => { if (e.key === "Enter") {
@@ -5972,12 +6538,14 @@ function App() {
                 canvasWidgets.length === 0
                     ? React.createElement("div", { style: { marginBottom: 10, padding: "30px 22px", textAlign: "center", background: T.panel, border: `1.5px dashed ${T.lineSoft}`, borderRadius: 4 } },
                         React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 400, fontSize: 15, textTransform: "uppercase", letterSpacing: "0.08em", color: T.ink2, marginBottom: 6 } }, "The canvas is clear by choice."),
-                        React.createElement("div", { style: { fontFamily: FONT_SERIF, fontStyle: "italic", fontSize: 13, color: T.ink3, lineHeight: 1.55 } }, "Only your focus remains. Pick a fuller mode from the Mode row above to bring cards back."))
+                        React.createElement("div", { style: { fontFamily: FONT_SERIF, fontStyle: "italic", fontSize: 13, color: T.ink3, lineHeight: 1.55 } }, "Only your focus remains. Tap the grid button above to bring cards back."))
+                    // V2.18 — cards with nothing in them go last, as one-line rows, so
+                    // they pair up instead of leaving holes beside fuller cards.
                     // Two columns on desktop; on mobile there's no room for a second
                     // column, so it collapses to one and every card (half or full)
                     // just stacks in order — same pattern as the Notes list/editor
                     // stacking, rather than clipping the right column off-screen.
-                    : React.createElement("div", { style: { display: "grid", gridTemplateColumns: isMobile ? "minmax(0, 1fr)" : "1fr 1fr", gap: 10, marginBottom: 10 } }, canvasWidgets.map(w => React.createElement(WidgetCard, { key: w.key, w: w, customize: customize, onHide: hideW, onToggleSize: toggleSize, onDragStart: setDragKey, onDragOver: setDragOver, onDrop: handleDrop, onDragEnd: () => { setDragKey(null); setDragOver(null); }, isTarget: dragOver === w.key }, renderContent(w.key)))),
+                    : React.createElement("div", { style: { display: "grid", gridTemplateColumns: isMobile ? "minmax(0, 1fr)" : "1fr 1fr", gap: 10, marginBottom: 10 } }, [...canvasWidgets.filter(w => !isCollapsedCard(w.key)), ...canvasWidgets.filter(w => isCollapsedCard(w.key))].map(w => { const collapsed = isCollapsedCard(w.key); return React.createElement(WidgetCard, { key: w.key, w: w, customize: customize, onHide: hideW, onToggleSize: toggleSize, onDragStart: setDragKey, onDragOver: setDragOver, onDrop: handleDrop, onDragEnd: () => { setDragKey(null); setDragOver(null); }, isTarget: dragOver === w.key, collapsed: collapsed, onExpand: () => toggleFold("add:" + w.key) }, collapsed ? null : renderContent(w.key)); })),
                 customize && hiddenWidgets.length > 0 && React.createElement("div", { style: { marginBottom: 10, padding: "12px 14px", background: T.panelAlt, border: `1.5px dashed ${T.lineSoft}`, borderRadius: 4 } },
                     React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 10, textTransform: "uppercase", letterSpacing: "0.1em", color: T.ink3, marginBottom: 8 } }, "Hidden cards (tap to restore)"),
                     React.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 6 } }, hiddenWidgets.map(w => React.createElement("button", { key: w.key, onClick: () => showW(w.key), style: { display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 10px", borderRadius: 3, border: `1.5px solid ${T.lineSoft}`, background: T.panel, cursor: "pointer", fontSize: 11, fontWeight: 600, color: T.ink2 } },
@@ -6124,7 +6692,7 @@ function App() {
                                             ? React.createElement("span", {style:{flexShrink:0,minWidth:52}}, React.createElement("span", {style:{fontSize:9,fontWeight:700,color:"#fff",background:T.red,padding:"2px 6px",borderRadius:2,letterSpacing:"0.08em",fontFamily:FONT_CONDENSED}}, "DUE"))
                                             : React.createElement("span", {style:{fontSize:10,color:T.ink3,flexShrink:0,minWidth:52,fontStyle:"italic"}}, "All day"),
                                     ev.isDue && !ev.isProjected && React.createElement(Checkbox, {done:false, onToggle:()=>toggleTask(ev.task.id)}),
-                                    React.createElement("span", {style:{flex:1,fontSize:13,fontWeight:500,color:T.ink,lineHeight:1.35}}, ev.title),
+                                    React.createElement("span", {style:{flex:1,fontSize:13,fontWeight:500,color:T.ink,lineHeight:1.35}}, ev.title, eventPlace(ev)),
                                     React.createElement("button", {onClick:()=>ev.isDue?setModal(ev.task):setCalModal(ev), style:C.iBtn(isMobile)},
                                         React.createElement("i", {className:"ti ti-dots", style:{fontSize:13}}))
                                 ))
@@ -6173,7 +6741,7 @@ function App() {
                                         : ev.isDue
                                             ? React.createElement("span", {style:{flexShrink:0,minWidth:58}}, React.createElement("span", {style:{fontSize:9,fontWeight:700,color:"#fff",background:T.red,padding:"2px 6px",borderRadius:2,letterSpacing:"0.08em",fontFamily:FONT_CONDENSED}}, "DUE"))
                                             : React.createElement("span", {style:{fontSize:10,color:T.ink3,flexShrink:0,minWidth:58,fontStyle:"italic"}}, "All day"),
-                                    React.createElement("span", {style:{flex:1,minWidth:0,fontSize:12.5,fontWeight:500,color:T.ink,lineHeight:1.35,wordBreak:"break-word"}}, ev.title)
+                                    React.createElement("span", {style:{flex:1,minWidth:0,fontSize:12.5,fontWeight:500,color:T.ink,lineHeight:1.35,wordBreak:"break-word"}}, ev.title, eventPlace(ev))
                                 ))
                         )
                     );
@@ -6261,7 +6829,7 @@ function App() {
                                 ev.timeLabel && React.createElement("div",{style:{fontSize:9,color:T.ink3}},ev.timeLabel),
                                 ev.isDue && React.createElement("div",{style:{fontSize:8.5,fontWeight:700,color:T.red,letterSpacing:"0.08em"}},"DUE")
                             ),
-                            React.createElement("div",{style:{flex:1,fontSize:11,color:T.ink,lineHeight:1.35,wordBreak:"break-word"}},ev.title),
+                            React.createElement("div",{style:{flex:1,fontSize:11,color:T.ink,lineHeight:1.35,wordBreak:"break-word"}},ev.title,eventPlace(ev)),
                             React.createElement("button",{onClick:()=>ev.isDue?setModal(ev.task):setCalModal(ev),style:C.iBtn(isMobile)},React.createElement("i",{className:"ti ti-dots",style:{fontSize:11}}))
                         );
                     })
@@ -6347,17 +6915,23 @@ function App() {
                     // Date and Time are parallel fields (both event metadata) and are
                     // sized identically on purpose — same flex, same minWidth — so
                     // they read as a matched pair instead of an arbitrary mismatch.
-                    React.createElement("input",{
-                        value:calDraftDay, onChange:e=>setCalDraftDay(e.target.value),
-                        placeholder:"Date (2026-07-04, Friday…)",
-                        style:{flex:1,minWidth:130,fontSize:12,padding:"7px 10px",background:T.panelAlt,border:`1px solid ${T.lineSoft}`,borderRadius:3,color:T.ink,outline:"none"}
-                    }),
+                    // V2.18 — the calendar grid picks the day (it used to be a typing box).
+                    React.createElement("div",{style:{flex:1,minWidth:130}},
+                        React.createElement(DateField,{value:isIsoDate(calDraftDay)?calDraftDay:"",onChange:v=>{setCalDraftDay(v);if(!v||(calDraftEnd&&calDraftEnd<=v))setCalDraftEnd("");},placeholder:"Date",ariaLabel:"Event date",style:{fontSize:isMobile?16:12,padding:isMobile?"9px 10px":"7px 10px"}})),
+                    isIsoDate(calDraftDay) && React.createElement("div",{style:{flex:1,minWidth:130}},
+                        React.createElement(DateField,{value:calDraftEnd,onChange:setCalDraftEnd,placeholder:"Last day (optional)",ariaLabel:"Last day (optional)",style:{fontSize:isMobile?16:12,padding:isMobile?"9px 10px":"7px 10px"}})),
                     React.createElement(TimeField,{
                         value:calDraftTime, onChange:setCalDraftTime,
                         onKeyDown:e=>{if(e.key==="Enter"&&calDraftTitle.trim())addCalendarEvent();},
                         placeholder:"Time (2pm, 2–3pm)",
                         wrapStyle:{flex:1,minWidth:130},
                         inputStyle:{fontSize:isMobile?16:12,padding:"7px 10px",background:T.panelAlt,border:`1px solid ${T.lineSoft}`,borderRadius:3,color:T.ink,outline:"none"}
+                    }),
+                    React.createElement("input",{
+                        value:calDraftLoc, onChange:e=>setCalDraftLoc(e.target.value),
+                        onKeyDown:e=>{if(e.key==="Enter"&&calDraftTitle.trim())addCalendarEvent();},
+                        placeholder:"Location (optional)", "aria-label":"Location", list:"ev-locations", maxLength:120,
+                        style:{flex:1,minWidth:130,fontSize:12,padding:"7px 10px",background:T.panelAlt,border:`1px solid ${T.lineSoft}`,borderRadius:3,color:T.ink,outline:"none",boxSizing:"border-box"}
                     }),
                     React.createElement("button",{
                         onClick:addCalendarEvent, disabled:!calDraftTitle.trim(),
@@ -6610,7 +7184,8 @@ function App() {
         if (!text)
             return;
         setProjects(p => p.map(proj => proj.id !== projId ? proj : {
-            ...proj, sections: { ...proj.sections, [secKey]: [...proj.sections[secKey], { id: uid(), text, done: false }] }
+            // V2.18 — a new item goes to the top, right under the add box.
+            ...proj, sections: { ...proj.sections, [secKey]: [{ id: uid(), text, done: false }, ...(proj.sections[secKey] || [])] }
         }));
         setProjectDraftInput(d => ({ ...d, [`${projId}-${secKey}`]: "" }));
     }
@@ -6828,28 +7403,35 @@ function App() {
             const draft = projectDraftInput[draftKey] || "";
             const doneCount = items.filter(it => it.done).length;
             const itemGroup = `pi:${proj.id}:${sec.key}`;
-            const itemDrag = Object.fromEntries(items.map(it => [it.id, items.length > 1 ? dragFor(itemGroup, it.id, (a, b, after) => reorderProjectItem(proj.id, sec.key, a, b, after), { marginTop: isMobile ? -3 : 1 }) : null]));
-            return (React.createElement("div", { key: sec.key, style: { border: T.cardBorder, borderRadius: 4, padding: "14px 16px", background: T.panel, marginBottom: 12, boxShadow: T.cardShadow } },
-                React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: items.length > 0 ? 10 : 0 } },
-                    React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 13, textTransform: "uppercase", letterSpacing: "0.1em", color: T.ink, background: T.ink, color: "#fff", padding: "2px 8px", borderRadius: 2 } }, sec.label),
-                    items.length > 0 && (React.createElement("span", { className: "v3-red-tag" }, items.length)),
-                    doneCount > 0 && (React.createElement("span", { style: { fontSize: 10, color: T.ink3, marginLeft: 2 } },
-                        doneCount,
-                        " done"))),
-                items.length > 0 && (React.createElement("div", { style: { marginBottom: 10 } }, items.map((it, i) => (React.createElement("div", { key: it.id, className: "ev-row", ...(itemDrag[it.id] ? itemDrag[it.id].rowProps : {}), style: { display: "flex", alignItems: "flex-start", gap: 8, padding: "7px 0", borderBottom: i < items.length - 1 ? `1px dashed ${T.lineSoft}` : "none", ...(itemDrag[it.id] ? itemDrag[it.id].rowStyle : {}) } },
+            const openItems = items.filter(it => !it.done), doneItems = items.filter(it => it.done);
+            const itemFoldKey = `pdone:${proj.id}:${sec.key}`;
+            const itemDrag = Object.fromEntries(items.map(it => [it.id, !it.done && openItems.length > 1 ? dragFor(itemGroup, it.id, (a, b, after) => reorderProjectItem(proj.id, sec.key, a, b, after), { marginTop: isMobile ? -3 : 1 }) : (openItems.length > 1 ? dragSpacer({ marginTop: isMobile ? -3 : 1 }) : null)]));
+            const itemRow = (it, i, list) => (React.createElement("div", { key: it.id, className: "ev-row", ...(itemDrag[it.id] ? itemDrag[it.id].rowProps : {}), style: { display: "flex", alignItems: "flex-start", gap: 8, padding: "7px 0", borderBottom: i < list.length - 1 ? `1px dashed ${T.lineSoft}` : "none", ...(itemDrag[it.id] ? itemDrag[it.id].rowStyle : {}) } },
                     itemDrag[it.id] && itemDrag[it.id].handle,
                     React.createElement("button", { onClick: () => toggleProjectItem(proj.id, sec.key, it.id), style: { width: isMobile ? 28 : 16, height: isMobile ? 28 : 16, borderRadius: 2, flexShrink: 0, marginTop: 2, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", border: it.done ? `1.5px solid ${T.ink}` : `1.5px solid ${T.ink3}`, background: it.done ? T.ink : "transparent", transition: "all .12s" } }, it.done && React.createElement("i", { className: "ti ti-check", style: { fontSize: isMobile ? 15 : 8, color: "#fff" } })),
                     React.createElement("span", { onClick: () => setProjectItemEdit({ projId: proj.id, secKey: sec.key, item: it }), title: "Click to edit", style: { flex: 1, fontSize: 13, color: it.done ? T.ink3 : T.ink, textDecoration: it.done ? "line-through" : "none", lineHeight: 1.45, cursor: "text" } }, it.text),
                     React.createElement("button", { onClick: () => setProjectItemEdit({ projId: proj.id, secKey: sec.key, item: it }), title: "Edit", className: "ev-handle", style: { ...C.iBtn(isMobile), padding: isMobile ? "10px" : "0 2px" } },
                         React.createElement("i", { className: "ti ti-pencil", style: { fontSize: 11 } })),
                     React.createElement("button", { onClick: () => deleteProjectItem(proj.id, sec.key, it.id), title: "Remove", className: "ev-handle", style: { ...C.iBtn(isMobile), padding: isMobile ? "10px" : "0 2px" } },
-                        React.createElement("i", { className: "ti ti-x", style: { fontSize: 11 } }))))))),
-                React.createElement("div", { style: { display: "flex", gap: 6, marginTop: items.length > 0 ? 2 : 10 } },
+                        React.createElement("i", { className: "ti ti-x", style: { fontSize: 11 } }))));
+            return (React.createElement("div", { key: sec.key, style: { border: T.cardBorder, borderRadius: 4, padding: "14px 16px", background: T.panel, marginBottom: 12, boxShadow: T.cardShadow } },
+                React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10 } },
+                    React.createElement("span", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 13, textTransform: "uppercase", letterSpacing: "0.1em", color: T.ink, background: T.ink, color: "#fff", padding: "2px 8px", borderRadius: 2 } }, sec.label),
+                    items.length > 0 && (React.createElement("span", { className: "v3-red-tag" }, items.length)),
+                    doneCount > 0 && (React.createElement("span", { style: { fontSize: 10, color: T.ink3, marginLeft: 2 } },
+                        doneCount,
+                        " done"))),
+                // V2.18 — the add box sits at the top, open items under it, and
+                // finished ones fold into "Done (n)" at the bottom.
+                React.createElement("div", { style: { display: "flex", gap: 6, marginBottom: items.length > 0 ? 8 : 0 } },
                     React.createElement("input", { value: draft, onChange: e => setProjectDraftInput(d => ({ ...d, [draftKey]: e.target.value })), onKeyDown: e => { if (e.key === "Enter") {
                             e.preventDefault();
                             addProjectItem(proj.id, sec.key);
                         } }, placeholder: `Add to ${sec.label.toLowerCase()}…`, style: { flex: 1, fontSize: 12.5, padding: "6px 10px", background: T.panelAlt, border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, color: T.ink, outline: "none", fontFamily: "inherit" } }),
-                    React.createElement("button", { onClick: () => addProjectItem(proj.id, sec.key), disabled: !draft.trim(), style: { padding: "6px 12px", borderRadius: 3, cursor: draft.trim() ? "pointer" : "default", fontSize: 11, fontWeight: 700, fontFamily: FONT_CONDENSED, textTransform: "uppercase", letterSpacing: "0.05em", background: draft.trim() ? T.ink : T.panelAlt, color: draft.trim() ? "#fff" : T.ink3, border: "none" } }, "ADD"))));
+                    React.createElement("button", { onClick: () => addProjectItem(proj.id, sec.key), disabled: !draft.trim(), style: { padding: "6px 12px", borderRadius: 3, cursor: draft.trim() ? "pointer" : "default", fontSize: 11, fontWeight: 700, fontFamily: FONT_CONDENSED, textTransform: "uppercase", letterSpacing: "0.05em", background: draft.trim() ? T.ink : T.panelAlt, color: draft.trim() ? "#fff" : T.ink3, border: "none" } }, "ADD")),
+                openItems.length > 0 && React.createElement("div", null, openItems.map(itemRow)),
+                doneItems.length > 0 && React.createElement(DoneFold, { count: doneItems.length, open: !!openFolds[itemFoldKey], onToggle: () => toggleFold(itemFoldKey) }),
+                openFolds[itemFoldKey] && doneItems.length > 0 && React.createElement("div", null, doneItems.map(itemRow))));
         }
         // ── Files card (Round 12) — files, links and folders for one project ──
         function FileRow(proj, f, isLast) {
@@ -7381,16 +7963,16 @@ function App() {
                             // different day.
                             React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 12 } },
                                 React.createElement("span", { style: { fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.12em", color: T.ink3 } }, "Date"),
-                                React.createElement("input", { type: "date", value: manualDateStr, onChange: e => setManualDateStr(e.target.value), style: { ...inputStyle, flexShrink: 0 } })),
+                                React.createElement("div", { style: { width: 170, flexShrink: 0 } }, React.createElement(DateField, { value: manualDateStr, onChange: v => setManualDateStr(v || toISODate(new Date())), clearable: false, ariaLabel: "Date" }))),
                             // Duration vs. start/end (round 10, item 6b) — "4pm to 9pm" is
                             // often easier than doing the subtraction yourself first.
                             React.createElement("div", { style: { display: "flex", gap: 5, marginBottom: 12 } },
                                 [["duration", "Hours / Minutes"], ["range", "Start – End"]].map(([key, lbl]) => React.createElement("button", { key, onClick: () => setManualEntryStyle(key), style: isMobile ? C.pill(manualEntryStyle === key, true) : { ...C.pill(manualEntryStyle === key), fontSize: 10.5, padding: "4px 10px" } }, lbl))),
                             manualEntryStyle === "range"
                                 ? React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center", marginBottom: 6, flexWrap: "wrap" } },
-                                    React.createElement("input", { type: "time", value: manualStartTime, onChange: e => setManualStartTime(e.target.value), style: { ...inputStyle, flexShrink: 0 } }),
+                                    React.createElement("div", { style: { width: 190, flexShrink: 0 } }, React.createElement(TimeSelect, { value: manualStartTime, onChange: setManualStartTime, ariaLabel: "Start time" })),
                                     React.createElement("span", { style: { fontSize: 11, color: T.ink3 } }, "to"),
-                                    React.createElement("input", { type: "time", value: manualEndTime, onChange: e => setManualEndTime(e.target.value), style: { ...inputStyle, flexShrink: 0 } }))
+                                    React.createElement("div", { style: { width: 190, flexShrink: 0 } }, React.createElement(TimeSelect, { value: manualEndTime, onChange: setManualEndTime, after: manualStartTime, ariaLabel: "End time" })))
                                 : React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center", marginBottom: 6 } },
                                     React.createElement("input", { type: "number", min: 0, inputMode: "numeric", value: manualHours, onChange: e => setManualHours(e.target.value), placeholder: "0", style: { ...inputStyle, width: 64 } }),
                                     React.createElement("span", { style: { fontSize: 11, color: T.ink3 } }, "hours"),
@@ -7413,7 +7995,7 @@ function App() {
                                 React.createElement("span", { style: { fontSize: 11, color: T.ink3 } }, "hrs"),
                                 React.createElement("input", { type: "number", min: 0, max: 59, inputMode: "numeric", value: editEntryDraft.minutes, onChange: ev => setEditEntryDraft(d => ({ ...d, minutes: ev.target.value })), style: { ...inputStyle, width: 56 } }),
                                 React.createElement("span", { style: { fontSize: 11, color: T.ink3 } }, "min"),
-                                React.createElement("input", { type: "date", value: editEntryDraft.dateStr, onChange: ev => setEditEntryDraft(d => ({ ...d, dateStr: ev.target.value })), style: { ...inputStyle, flexShrink: 0 } })),
+                                React.createElement("div", { style: { width: 160, flexShrink: 0 } }, React.createElement(DateField, { value: editEntryDraft.dateStr, onChange: v => setEditEntryDraft(d => ({ ...d, dateStr: v || d.dateStr })), clearable: false, ariaLabel: "Date" }))),
                             React.createElement("div", { style: { marginBottom: 8 } },
                                 React.createElement("input", { value: editEntryDraft.client, onChange: ev => setEditEntryDraft(d => ({ ...d, client: ev.target.value })), placeholder: "Who or what job is this for? (optional)", list: "tc-clients-edit", style: { ...inputStyle, width: "100%" } }),
                                 React.createElement("datalist", { id: "tc-clients-edit" }, knownClients.map(c => React.createElement("option", { key: c, value: c })))),
@@ -8108,6 +8690,12 @@ function App() {
             billUndo && React.createElement("div", { role: "status", style: { position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: isMobile ? 88 : 28, zIndex: 85, display: "flex", alignItems: "center", gap: 14, padding: "10px 12px 10px 16px", background: T.ink, color: "#FFFFFF", borderRadius: 4, boxShadow: "0 6px 20px rgba(0,0,0,0.3)", fontSize: 12.5, maxWidth: "92vw", boxSizing: "border-box" } },
                 React.createElement("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, `Done. \u201C${billUndo.title}\u201D moved to ${shortDueLabel(billUndo.nextDue)}.`),
                 React.createElement("button", { onClick: undoBill, style: { flexShrink: 0, background: "transparent", border: "1.5px solid rgba(255,255,255,0.5)", borderRadius: 3, color: "#FFFFFF", cursor: "pointer", fontSize: 11.5, fontWeight: 700, padding: isMobile ? "8px 12px" : "4px 10px", letterSpacing: "0.04em", textTransform: "uppercase" } }, "Undo")),
+            toast && React.createElement("div", { role: "status", style: { position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: (isMobile ? 88 : 28) + (billUndo ? 54 : 0), zIndex: 85, display: "flex", alignItems: "center", gap: 14, padding: toast.label ? "10px 12px 10px 16px" : "11px 16px", background: T.ink, color: "#FFFFFF", borderRadius: 4, boxShadow: "0 6px 20px rgba(0,0,0,0.3)", fontSize: 12.5, maxWidth: "92vw", boxSizing: "border-box" } },
+                React.createElement("span", { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, toast.msg),
+                toast.label && React.createElement("button", { onClick: () => { const run = toast.run; setToast(null); if (run)
+                        run(); }, style: { flexShrink: 0, background: "transparent", border: "1.5px solid rgba(255,255,255,0.5)", borderRadius: 3, color: "#FFFFFF", cursor: "pointer", fontSize: 11.5, fontWeight: 700, padding: isMobile ? "8px 12px" : "4px 10px", letterSpacing: "0.04em", textTransform: "uppercase" } }, toast.label)),
+            // V2.18 — places already used on events, offered as you type a location.
+            React.createElement("datalist", { id: "ev-locations" }, [...new Set(calendarEvents.map(ev => (ev.location || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)).map(l => React.createElement("option", { key: l, value: l }))),
             showR14Notice && React.createElement(RemindersNotice, { onClose: dismissR14Notice }),
             lightboxAttachment && React.createElement(FilePreview, { attachment: lightboxAttachment, onClose: () => setLightboxAttachment(null) }),
             tourOpen && React.createElement(GuidedTour, { setTab, onClose: closeTour }),

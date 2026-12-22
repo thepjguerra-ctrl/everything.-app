@@ -18,7 +18,7 @@ Open `index.html` in any text editor and search for these:
 
 `const SECS` — the six sections on Today (Must Happen, Making, Life Admin, etc). Rename them, reorder them, swap the icons.
 
-`const PRESETS` — the day modes (Balanced Day, Creative Day, Admin Day, Survival Day, Deep Work Day) that lay out the canvas when you click one. Change what each mode shows or how it's sized.
+`const PRESETS` — the starting layout of the cards on Today (which cards show, in what order, half or full width). Anyone can rearrange their own with the grid button on Today.
 
 `const T` — the color palette. Every color in the app traces back to this one object.
 
