@@ -80,9 +80,10 @@ const SHELL_OPTIONAL = [
   './assets/icon-192.png',
   './assets/icon-512.png',
   './assets/icon-maskable-512.png',
-  // Rendered by the desktop sidebar — brand wordmark and footer emblem.
-  './assets/everything_logo.png',
-  './assets/everything_emblem.png',
+  // Brand images the app shows: the emblem (sidebar, install card) and the
+  // wordmark under the Today headline.
+  './assets/everything_emblem_mark.png',
+  './assets/everything_wordmark_dark.png',
 ].map((u) => new URL(u, self.location.href).href);
 
 // The app cannot boot without these, so a failure here fails the install and the

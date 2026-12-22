@@ -208,6 +208,8 @@
       70%  { transform: translate(1px,0); text-shadow: none; }
       100% { transform: translate(0,0); text-shadow: none; }
     }
+    @keyframes ev-install-bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-9px); } }
+    .ev-install-bob { animation: ev-install-bob 1s ease-in-out infinite; }
     .ev-clock-glitching {
       animation: ev-clock-glitch 1.4s steps(2, end) 1;
     }
@@ -253,6 +255,14 @@
           }
         }
       } catch (e) { /* private-mode / disabled storage — app will just start fresh */ }
+      // ── Install prompt (V2.19) ──────────────────────────────────────────────
+      // Chrome, Edge and Android fire beforeinstallprompt once the page counts
+      // as installable. It can fire before React has loaded, so it is caught
+      // here and held for the Install button (see the install flow in the app).
+      window.__evInstall = { prompt: null, installed: false };
+      function __evInstallChanged() { try { window.dispatchEvent(new Event('ev-install-change')); } catch (e) {} }
+      window.addEventListener('beforeinstallprompt', function(e) { e.preventDefault(); window.__evInstall.prompt = e; __evInstallChanged(); });
+      window.addEventListener('appinstalled', function() { window.__evInstall.prompt = null; window.__evInstall.installed = true; __evInstallChanged(); });
       var rootEl = document.getElementById('root');
       window.__everythingShowError = function(title, detail) {
         try {
@@ -400,7 +410,7 @@ const PRE_IMPORT_SNAPSHOT_MAX_AGE_MS = 5 * 24 * 60 * 60 * 1000; // 5 days
 // "More" sheet footer.
 const STUDIO_URL = "https://itseverythingperiod.com";
 // Release number, shown in Settings (separate from APP_VERSION above, which is the data schema and must not change casually). Small change: bump the second number (2.17). Big change: bump the first (3.0).
-const APP_RELEASE = "2.18";
+const APP_RELEASE = "2.19";
 // ── Startup quotes ────────────────────────────────────────────────────────────
 // Small inspirational line shown at the top of Today. One is chosen at random on
 // every load, so it changes on each refresh/startup. Each line includes
@@ -4089,6 +4099,140 @@ function DoneFold({ count, open, onToggle }) {
         React.createElement("i", { className: `ti ${open ? "ti-chevron-down" : "ti-chevron-right"}`, style: { fontSize: 12 }, "aria-hidden": true }),
         `Done (${count})`);
 }
+// ── V2.19: install flow ──────────────────────────────────────────────────────
+// Getting the app onto the home screen (or the dock). Chrome, Edge and Android
+// hand the page an install prompt (caught in the boot script above as
+// window.__evInstall.prompt) and one tap opens the browser's own install
+// pop-up. Apple gives websites no way to do that, so on iPhone, iPad and Mac
+// Safari the Install button opens a short guide that points at the real menu.
+// Nothing here touches the saved app data: the only thing stored is the day
+// the invite was last dismissed, under its own device-local key (never in a
+// backup or sync).
+const INSTALL_DISMISS_KEY = "everything-install-dismissed";
+function isStandaloneApp() {
+    try {
+        if (window.navigator.standalone === true)
+            return true;
+        return ["standalone", "fullscreen", "minimal-ui", "window-controls-overlay"].some(m => window.matchMedia(`(display-mode: ${m})`).matches);
+    }
+    catch (e) {
+        return false;
+    }
+}
+function installPlatform() {
+    const ua = navigator.userAgent || "";
+    // iPadOS reports itself as a Mac; the touch points give it away.
+    const touchMac = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
+    if (/iPhone|iPad|iPod/.test(ua) || touchMac) {
+        const browser = /CriOS/.test(ua) ? "chrome" : /FxiOS/.test(ua) ? "firefox" : /EdgiOS/.test(ua) ? "edge" : /OPiOS|OPT\/|DuckDuckGo|GSA\/|Brave/.test(ua) ? "other" : "safari";
+        return { os: /iPad/.test(ua) || touchMac ? "ipad" : "iphone", browser };
+    }
+    const safari = /Safari\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|OPR\/|Firefox\//.test(ua);
+    if (/Macintosh/.test(ua) && safari)
+        return { os: "mac", browser: "safari" };
+    return { os: /Android/.test(ua) ? "android" : "desktop", browser: "other" };
+}
+// What the guide says and where its arrow points, per device and browser.
+function installGuideFor(p) {
+    const ios = p.os === "iphone" || p.os === "ipad";
+    if (p.os === "iphone" && p.browser === "safari")
+        return { arrow: "bottom", share: true, steps: ["Tap Share in Safari's bar at the bottom.", "Tap Add to Home Screen."], note: "No Share button there? Tap the \u2022\u2022\u2022 button first, then Share." };
+    if (p.os === "ipad" && p.browser === "safari")
+        return { arrow: "top-right", share: true, steps: ["Tap Share in Safari's bar at the top.", "Tap Add to Home Screen."], note: "No Share button there? Tap the \u2022\u2022\u2022 button first, then Share." };
+    if (ios && p.browser === "chrome")
+        return { arrow: "top-right", share: true, steps: ["Tap Share at the top right, in the address bar.", "Tap Add to Home Screen."], note: "If the address bar is hidden, scroll up a little first." };
+    if (ios)
+        return { arrow: p.os === "iphone" ? "bottom" : "top-right", share: true, steps: ["Open this browser's menu and tap Share.", "Tap Add to Home Screen."], note: "" };
+    if (p.os === "mac")
+        return { arrow: "top-left", share: false, steps: ["Click File in the menu bar at the top of the screen.", "Click Add to Dock."], note: "" };
+    return { arrow: "top-right", share: false, steps: ["Open your browser's menu.", "Choose Install app, or Add to Home screen."], note: "" };
+}
+function readInstallDismissDay() {
+    try {
+        return localStorage.getItem(INSTALL_DISMISS_KEY) || "";
+    }
+    catch (e) {
+        return "";
+    }
+}
+// Re-renders when the browser offers (or withdraws) its install prompt, or the
+// app starts running installed.
+function useInstallState() {
+    const [, bump] = useState(0);
+    useEffect(() => {
+        const on = () => bump(n => n + 1);
+        window.addEventListener("ev-install-change", on);
+        let mq = null;
+        try {
+            mq = window.matchMedia("(display-mode: standalone)");
+            if (mq.addEventListener)
+                mq.addEventListener("change", on);
+        }
+        catch (e) {
+            mq = null;
+        }
+        return () => {
+            window.removeEventListener("ev-install-change", on);
+            if (mq && mq.removeEventListener)
+                mq.removeEventListener("change", on);
+        };
+    }, []);
+    const st = window.__evInstall || {};
+    return { installed: isStandaloneApp() || !!st.installed, canPrompt: !!st.prompt };
+}
+// Apple's share glyph (a box with an arrow leaving the top), drawn here so the
+// guide shows the same shape the person is looking for.
+function ShareGlyph({ size = 18, color }) {
+    return React.createElement("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: color || "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true, style: { verticalAlign: "-4px", flexShrink: 0 } },
+        React.createElement("path", { d: "M12 3v12" }),
+        React.createElement("path", { d: "M8 7l4-4 4 4" }),
+        React.createElement("path", { d: "M7 11H6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-1" }));
+}
+// The guide: a dimmed screen, an arrow at the real menu, two steps. One tap
+// anywhere closes it.
+function InstallGuide({ onClose }) {
+    const g = installGuideFor(installPlatform());
+    const atBottom = g.arrow === "bottom";
+    const arrowPos = atBottom ? { bottom: 14, left: "50%", marginLeft: -22 } : g.arrow === "top-left" ? { top: 8, left: 74 } : { top: 8, right: 22 };
+    const cardPos = atBottom ? { bottom: 96, left: "50%", transform: "translateX(-50%)" } : g.arrow === "top-left" ? { top: 84, left: 24 } : { top: 84, right: 16 };
+    useEffect(() => {
+        const key = e => { if (e.key === "Escape")
+            onClose(); };
+        document.addEventListener("keydown", key);
+        return () => document.removeEventListener("keydown", key);
+    }, []);
+    return React.createElement("div", { role: "dialog", "aria-label": "How to install the app", onClick: onClose, style: { position: "fixed", inset: 0, zIndex: 400, background: "rgba(0,0,0,0.78)", cursor: "pointer" } },
+        React.createElement("div", { className: "ev-install-bob", "aria-hidden": true, style: { position: "fixed", width: 44, height: 44, color: T.red, ...arrowPos } },
+            React.createElement("svg", { width: 44, height: 44, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 3, strokeLinecap: "round", strokeLinejoin: "round", style: { transform: atBottom ? "rotate(180deg)" : "none" } },
+                React.createElement("path", { d: "M12 21V4" }),
+                React.createElement("path", { d: "M5 11l7-7 7 7" }))),
+        React.createElement("div", { style: { position: "fixed", width: "min(320px, calc(100vw - 32px))", boxSizing: "border-box", background: T.panel, border: `2px solid ${T.line}`, borderRadius: 6, boxShadow: "0 10px 32px rgba(0,0,0,0.4)", padding: "16px 18px 14px", ...cardPos } },
+            React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 18, textTransform: "uppercase", color: T.ink, lineHeight: 1.05, marginBottom: 12 } },
+                "Install ",
+                React.createElement("span", { style: { color: T.red } }, "EVERYTHING.")),
+            g.steps.map((text, i) => React.createElement("div", { key: i, style: { display: "flex", alignItems: "flex-start", gap: 10, marginBottom: 10 } },
+                React.createElement("span", { style: { flexShrink: 0, width: 22, height: 22, borderRadius: 2, background: T.ink, color: "#FFFFFF", fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 13, display: "flex", alignItems: "center", justifyContent: "center" } }, i + 1),
+                React.createElement("span", { style: { fontSize: 14, color: T.ink, lineHeight: 1.45, fontWeight: 600 } }, text, i === 0 && g.share && React.createElement("span", { style: { marginLeft: 6, color: T.red } }, React.createElement(ShareGlyph, { size: 19 }))))),
+            g.note && React.createElement("div", { style: { fontSize: 12, color: T.ink2, lineHeight: 1.5, marginBottom: 8 } }, g.note),
+            React.createElement("div", { style: { fontSize: 10.5, color: T.ink3, letterSpacing: "0.06em", textTransform: "uppercase", fontWeight: 700 } }, "Tap anywhere to close")));
+}
+// The small "Install EVERYTHING." pop-up someone lands on from a "Get the app"
+// link (?install=1) in a browser that can install in one tap. The browser only
+// opens its install pop-up from a real tap, so this is that tap.
+function InstallAsk({ onInstall, onClose }) {
+    const isMobile = useIsMobile();
+    return React.createElement("div", { role: "dialog", "aria-label": "Install the app", onClick: onClose, style: { position: "fixed", inset: 0, zIndex: 400, background: "rgba(0,0,0,0.6)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, boxSizing: "border-box" } },
+        React.createElement("div", { onClick: e => e.stopPropagation(), style: { width: "min(340px, 100%)", boxSizing: "border-box", background: T.panel, border: `2px solid ${T.line}`, borderRadius: 6, boxShadow: "0 10px 32px rgba(0,0,0,0.4)", padding: "20px 20px 16px" } },
+            React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 22, textTransform: "uppercase", color: T.ink, lineHeight: 1.05, marginBottom: 8 } },
+                "Install ",
+                React.createElement("span", { style: { color: T.red } }, "EVERYTHING.")),
+            React.createElement("div", { style: { fontSize: 13, color: T.ink2, lineHeight: 1.55, marginBottom: 16 } }, "It opens like an app, full screen, and keeps working offline. Everything you add stays on this device."),
+            React.createElement("div", { style: { display: "flex", gap: 8 } },
+                React.createElement("button", { autoFocus: !isMobile, onClick: onInstall, style: { ...C.btnPrimary, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 } },
+                    React.createElement("i", { className: "ti ti-download", style: { fontSize: 14 }, "aria-hidden": true }),
+                    "Install the app"),
+                React.createElement("button", { onClick: onClose, style: C.btnGhost }, "Not now"))));
+}
 // ── Modals ────────────────────────────────────────────────────────────────────
 function TaskModal({ task, onSave, onDelete, onClose }) {
     const isMobile = useIsMobile();
@@ -4440,7 +4584,7 @@ function SyncPanel() {
                 } }, msg.text),
             React.createElement("div", { style: note }, "Your sync project belongs to you: the data sits in your Supabase account, not with EVERYTHING. Backups still work the same way and are still worth keeping.")));
 }
-function SettingsView({ modules, onToggleModule, bottomBarModule, onPickBottomBarModule, onReplayTour, onModuleTour, renderDoneHistory, doneCount, openDone, onDoneJumpHandled }) {
+function SettingsView({ modules, onToggleModule, bottomBarModule, onPickBottomBarModule, onReplayTour, onModuleTour, renderDoneHistory, doneCount, openDone, onDoneJumpHandled, canInstall, onInstall }) {
     const [importStatus, setImportStatus] = useState(null);
     const [importMsg, setImportMsg] = useState("");
     const [confirmClear, setConfirmClear] = useState(false);
@@ -4525,7 +4669,11 @@ function SettingsView({ modules, onToggleModule, bottomBarModule, onPickBottomBa
             React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
                 React.createElement("button", { onClick: onReplayTour, style: { display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 600, color: T.ink2, background: "none", border: `1.5px solid ${T.lineSoft}`, borderRadius: 3, cursor: "pointer", padding: "5px 10px" } },
                     React.createElement("i", { className: "ti ti-map-pin", style: { fontSize: 12 }, "aria-hidden": true }),
-                    "Replay the guided tour"))),
+                    "Replay the guided tour"),
+                // V2.19 — always here while the app runs in a browser tab; gone once installed.
+                canInstall && React.createElement("button", { onClick: onInstall, "data-install": "settings", style: { display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11, fontWeight: 700, color: "#FFFFFF", background: T.ink, border: `1.5px solid ${T.ink}`, borderRadius: 3, cursor: "pointer", padding: "5px 10px" } },
+                    React.createElement("i", { className: "ti ti-download", style: { fontSize: 12 }, "aria-hidden": true }),
+                    "Install the app"))),
         // ── Your Data — the most important thing in Settings, kept prominent ──────
         React.createElement("span", { style: C.lbl }, "Your data"),
         React.createElement("div", { "data-tour": "settings-data", style: { ...C.refCard, marginBottom: 10, border: `2px solid ${T.line}` } },
@@ -4868,11 +5016,14 @@ function FilePreview({ attachment, onClose }) {
 // itself. A dimmed backdrop with a cutout "spotlight" (a giant box-shadow
 // around the target's real bounding box) plus a small callout card do the
 // pointing; Skip/Back/Next control it.
+// V2.19 — shown first, and only while the app is running in a browser tab.
+const INSTALL_TOUR_STEP = { tab: "today", target: '[data-tour="install"]',
+    title: "First, put it on your home screen.", body: "EVERYTHING. works best as an app: one tap to open, full screen, and it keeps working offline. Install it now, then carry on with the tour.", action: "Install the app" };
 const TOUR_STEPS = [
     { tab: "today", target: '[data-tour="today-page"]',
         title: "Start here: Today.", body: "Your whole day on one page. Type straight into any card, check things off as you go, and tap the three dots on an item to edit it. The day stays open, so there is nothing to close out." },
     { tab: "calendar", target: '[data-tour="calendar-add"]',
-        title: "Put dates on the Calendar.", body: "Give an event a title, a day (Friday, tomorrow, or 2026-07-04) and a time, then hit Add. Day, Week and Month up top change how much you see at once." },
+        title: "Put dates on the Calendar.", body: "Give an event a title, pick its day on the calendar, add a time and a place if you like, then hit Add. Day, Week and Month up top change how much you see at once." },
     { tab: "notes", target: '[data-tour="thoughts-page"]',
         title: "Thoughts.", body: "Notes and ideas live together here. Switch between them with the tabs up top." },
     { tab: "settings", target: '[data-tour="settings-modules"]',
@@ -4895,7 +5046,7 @@ const MODULE_TOURS = {
     ],
     timeclock: [
         { tab: "timeclock", target: '[data-tour="timeclock-log"]',
-            title: "Time Clock is on.", body: "Start a timer when you begin working, or log the hours afterwards. Put a person or job on each entry so the hours add up per person." },
+            title: "Time Clock is on.", body: "Log your hours after the fact, or start a timer when you begin working. Put a person or job on each entry so the hours add up per person." },
         { tab: "timeclock", target: '[data-tour="timeclock-stats"]',
             title: "See what you are owed.", body: "To Invoice adds up every hour you have not billed yet. Once you have logged some hours, tap To invoice on an entry when it is billed, and use the By person picker to see one person at a time. Find Time Clock in the sidebar, or under More on a phone." },
     ],
@@ -4965,7 +5116,7 @@ function tourVisibleRect(el) {
     const bottom = Math.min(er.bottom, pr.bottom, window.innerHeight), right = Math.min(er.right, pr.right, window.innerWidth);
     return { top, left, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
 }
-function GuidedTour({ setTab, onClose, onSkip, steps = TOUR_STEPS }) {
+function GuidedTour({ setTab, onClose, onSkip, steps = TOUR_STEPS, onAction }) {
     const isMobile = useIsMobile();
     const [step, setStep] = useState(0);
     const [rect, setRect] = useState(null);
@@ -5073,6 +5224,9 @@ function GuidedTour({ setTab, onClose, onSkip, steps = TOUR_STEPS }) {
                 React.createElement("button", { onClick: onSkip || onClose, title: "Skip", style: { background: "none", border: "none", cursor: "pointer", color: T.ink3, fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em" } }, "Skip")),
             React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 18, textTransform: "uppercase", color: T.ink, marginBottom: 8, lineHeight: 1.05 } }, s.title),
             React.createElement("div", { style: { fontSize: 13, color: T.ink2, lineHeight: 1.55, marginBottom: 16 } }, s.body),
+            s.action && onAction && React.createElement("button", { onClick: onAction, style: { ...C.btnPrimary, flex: "none", width: "100%", marginBottom: 14, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 } },
+                React.createElement("i", { className: "ti ti-download", style: { fontSize: 14 }, "aria-hidden": true }),
+                s.action),
             React.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 } },
                 React.createElement("div", { style: { display: "flex", gap: 5 } },
                     steps.length > 1 && steps.map((_, i) => React.createElement("span", { key: i, style: { width: i === step ? 16 : 6, height: 6, borderRadius: 3, background: i === step ? T.red : T.lineSoft, transition: "all .15s" } }))),
@@ -5394,7 +5548,7 @@ function App() {
     const [newListName, setNewListName] = useState("");
     const [openListId, setOpenListId] = useState(null);
     const [listDraftInput, setListDraftInput] = useState({}); // keyed by listId — no sections, so one draft per list
-    const [timeEntryMode, setTimeEntryMode] = useState("timer"); // "timer" | "manual" — which draft card is showing
+    const [timeEntryMode, setTimeEntryMode] = useState("manual"); // "timer" | "manual" — which draft card is showing
     const [timeDraftClient, setTimeDraftClient] = useState(""); // round 10, item 6c — freeform, sticky across entries like the old area was
     const [timeDraftNote, setTimeDraftNote] = useState("");
     const [manualHours, setManualHours] = useState("");
@@ -5441,6 +5595,97 @@ function App() {
         const timer = setTimeout(() => setBillUndo(null), 8000);
         return () => clearTimeout(timer);
     }, [billUndo]);
+    // ── V2.19: install flow ─────────────────────────────────────────────────
+    const install = useInstallState();
+    // null | "ask" (one-tap pop-up) | "guide" (the pointing steps)
+    const [installUi, setInstallUi] = useState(null);
+    // Where the invite shows on Today: the full card until it is first
+    // dismissed, then a slim banner from the next day on (at most once a day),
+    // and nothing for the rest of a day it was dismissed on.
+    const [installSurface, setInstallSurface] = useState(() => {
+        const day = readInstallDismissDay();
+        return !day ? "card" : day === toISODate(new Date()) ? "none" : "banner";
+    });
+    function dismissInstall() {
+        try {
+            localStorage.setItem(INSTALL_DISMISS_KEY, toISODate(new Date()));
+        }
+        catch (e) { /* private mode: it just shows again next time */ }
+        setInstallSurface("none");
+    }
+    // One tap where the browser allows it (its own install pop-up), the guide
+    // everywhere else.
+    function startInstall() {
+        const st = window.__evInstall;
+        const ev = st && st.prompt;
+        if (!ev || typeof ev.prompt !== "function") {
+            setInstallUi("guide");
+            return;
+        }
+        st.prompt = null; // a prompt can only be used once
+        let asked;
+        try {
+            asked = Promise.resolve(ev.prompt()).then(() => ev.userChoice);
+        }
+        catch (e) {
+            setInstallUi("guide");
+            return;
+        }
+        setInstallUi(null);
+        asked.then(choice => {
+            if (choice && choice.outcome === "accepted")
+                st.installed = true;
+            window.dispatchEvent(new Event("ev-install-change"));
+        }).catch(() => setInstallUi("guide"));
+    }
+    // Arriving from a "Get the app" link (?install=1) opens the install flow
+    // straight away, then tidies the address so a reload doesn't repeat it.
+    const cameForInstall = useRef((() => { try {
+        return new URL(window.location.href).searchParams.get("install") === "1" && !isStandaloneApp();
+    }
+    catch (e) {
+        return false;
+    } })());
+    useEffect(() => {
+        let wants = false;
+        try {
+            const u = new URL(window.location.href);
+            wants = u.searchParams.get("install") === "1";
+            if (wants) {
+                u.searchParams.delete("install");
+                window.history.replaceState(null, "", u.pathname + (u.searchParams.toString() ? "?" + u.searchParams.toString() : "") + u.hash);
+            }
+        }
+        catch (e) {
+            wants = false;
+        }
+        if (!wants || isStandaloneApp())
+            return;
+        const p = installPlatform();
+        setInstallUi(p.os === "iphone" || p.os === "ipad" || p.os === "mac" ? "guide" : "ask");
+    }, []);
+    // The invite on Today. Not rendered at all once the app is installed.
+    function renderInstallInvite() {
+        if (install.installed || installSurface === "none")
+            return null;
+        if (installSurface === "banner")
+            return React.createElement("div", { "data-tour": "install", style: { marginBottom: 12, display: "flex", alignItems: "center", gap: 10, padding: isMobile ? "4px 4px 4px 12px" : "5px 6px 5px 12px", background: T.panel, border: `1.5px solid ${T.lineSoft}`, borderRadius: 4 } },
+                React.createElement("i", { className: "ti ti-download", style: { fontSize: 14, color: T.red, flexShrink: 0 }, "aria-hidden": true }),
+                React.createElement("button", { onClick: startInstall, style: { flex: 1, minWidth: 0, textAlign: "left", background: "none", border: "none", cursor: "pointer", padding: isMobile ? "8px 0" : "3px 0", fontFamily: "inherit", fontSize: 12.5, fontWeight: 700, color: T.ink } }, "Install the app"),
+                React.createElement("button", { onClick: dismissInstall, title: "Not now", "aria-label": "Dismiss", style: C.iBtn(isMobile) },
+                    React.createElement("i", { className: "ti ti-x", style: { fontSize: 13 }, "aria-hidden": true })));
+        return React.createElement("div", { "data-tour": "install", style: { marginBottom: 14, padding: "12px 14px", background: T.panel, border: `1.5px solid ${T.ink}`, borderRadius: 4, boxShadow: T.actionShadow, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } },
+            React.createElement("span", { "aria-hidden": true, style: { width: 40, height: 40, borderRadius: 8, background: T.sidebar, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 } },
+                React.createElement("img", { src: "assets/everything_emblem_mark.png", alt: "", style: { width: 24, height: 24, objectFit: "contain" }, onError: e => { e.target.style.display = "none"; } })),
+            React.createElement("div", { style: { flex: 1, minWidth: 170 } },
+                React.createElement("div", { style: { fontFamily: FONT_CONDENSED, fontWeight: 700, fontSize: 13, textTransform: "uppercase", letterSpacing: "0.05em", color: T.ink, marginBottom: 3 } }, "Put it on your home screen."),
+                React.createElement("div", { style: { fontSize: 12, color: T.ink2, lineHeight: 1.5 } }, "Opens like an app, full screen, and keeps working offline.")),
+            React.createElement("div", { style: { display: "flex", gap: 6, flexShrink: 0 } },
+                React.createElement("button", { onClick: startInstall, style: { display: "inline-flex", alignItems: "center", gap: 6, padding: isMobile ? "9px 14px" : "6px 13px", borderRadius: 3, border: "none", background: T.ink, color: "#FFFFFF", cursor: "pointer", fontSize: 11.5, fontWeight: 700, letterSpacing: "0.02em" } },
+                    React.createElement("i", { className: "ti ti-download", style: { fontSize: 13 }, "aria-hidden": true }),
+                    "Install the app"),
+                React.createElement("button", { onClick: dismissInstall, style: { padding: isMobile ? "9px 12px" : "6px 11px", borderRadius: 3, border: `1.5px solid ${T.lineSoft}`, background: "transparent", color: T.ink2, cursor: "pointer", fontSize: 11.5, fontWeight: 600 } }, "Not now")));
+    }
     // V2.18 — one short message bar with a single action (Undo, Track). Same
     // few-second safety net as the bill one above; never saved.
     const [toast, setToast] = useState(null);
@@ -6221,6 +6466,10 @@ function App() {
     // Skipping and finishing the walkthrough both just close it and mark it seen —
     // "skippable at any point" means neither path should re-trigger it on reload.
     function closeTour() { setTourOpen(false); setOnboardingSeen(true); }
+    // V2.19 — installing is the tour's first step, only while the app is in a
+    // browser tab and the person didn't just arrive through the install link.
+    // Worked out once per run of the tour so the steps don't shift mid-tour.
+    const tourSteps = React.useMemo(() => (!isStandaloneApp() && !(window.__evInstall || {}).installed && !cameForInstall.current ? [INSTALL_TOUR_STEP, ...TOUR_STEPS] : TOUR_STEPS), [tourOpen]);
     function replayTour() { setTourOpen(true); }
     // Any manual layout change marks the layout "custom" so the Mode row highlights
     // nothing (an honest signal that you've diverged from every preset). Re-picking a
@@ -6449,6 +6698,8 @@ function App() {
                 i > 0 && React.createElement("span", { "aria-hidden": true, style: { color: T.red, fontWeight: 900, padding: "0 3px" } }, "\u00B7"),
                 React.createElement("button", { type: "button", onClick: p.on, style: { background: "none", border: "none", padding: isMobile ? "6px 0" : "1px 0", cursor: "pointer", fontFamily: "inherit", fontSize: 12.5, fontWeight: 700, color: p.red ? T.red : T.ink, textAlign: "left", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, p.text))));
         return (React.createElement("div", { "data-tour": "today-page", style: { padding: "1.4rem 1.6rem" } },
+            // V2.19 — "Install the app", for anyone using it in a browser tab.
+            renderInstallInvite(),
             // Backup reminder — shows once a week's gone by without a backup on
             // this device (see isBackupDue). "Later" snoozes it two days.
             backupDue && React.createElement("div", { style: { marginBottom: 14, padding: "12px 15px", background: T.panel, border: `1.5px solid ${T.ink}`, borderRadius: 4, boxShadow: T.actionShadow, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" } },
@@ -6473,6 +6724,8 @@ function App() {
                             "YOUR DAY,",
                             React.createElement("br", null),
                             React.createElement("span", { style: { color: T.red } }, "ORGANIZED.")),
+                        // V2.19 — the EVERYTHING. wordmark, under the headline on every screen size.
+                        React.createElement("img", { src: "assets/everything_wordmark_dark.png", alt: "EVERYTHING.", style: { display: "block", height: 42, width: "auto", margin: "-3px 0 12px" }, onError: e => { e.target.style.display = "none"; } }),
                         glanceLine),
                     React.createElement(TodayClock, null)),
                 React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" } },
@@ -7946,7 +8199,8 @@ function App() {
                         React.createElement("button", { onClick: () => askConfirm({ title: "Discard timer", message: "This running timer will be discarded without logging any time.", confirmLabel: "Discard timer", onConfirm: cancelTimer }), style: { padding: "9px 16px", borderRadius: 4, cursor: "pointer", fontSize: 12.5, fontWeight: 600, background: "transparent", color: T.ink3, border: `1px solid ${T.line}` } }, "Discard")))
                 : React.createElement("div", { "data-tour": "timeclock-log", style: { border: T.cardBorder, borderRadius: 4, padding: "16px", background: T.panel, marginBottom: 16, boxShadow: T.cardShadow } },
                     React.createElement("div", { style: { display: "flex", gap: 5, marginBottom: 14 } },
-                        ["timer", "manual"].map(mode => React.createElement("button", { key: mode, onClick: () => setTimeEntryMode(mode), style: isMobile ? C.pill(timeEntryMode === mode, true) : { ...C.pill(timeEntryMode === mode), fontSize: 11 } }, mode === "timer" ? "Start a Timer" : "Log Manually"))),
+                        // V2.19 — logging a time comes first (and is what opens); the timer is second.
+                        ["manual", "timer"].map(mode => React.createElement("button", { key: mode, onClick: () => setTimeEntryMode(mode), style: isMobile ? C.pill(timeEntryMode === mode, true) : { ...C.pill(timeEntryMode === mode), fontSize: 11 } }, mode === "timer" ? "Start a Timer" : "Log a Time"))),
                     React.createElement("div", { style: { marginBottom: 12 } },
                         React.createElement("input", { value: timeDraftNote, onChange: e => setTimeDraftNote(e.target.value), placeholder: "What are you working on? (optional)", style: { ...inputStyle, width: "100%" } })),
                     React.createElement("div", { style: { fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.12em", color: T.ink3, marginBottom: 6 } }, "PERSON / JOB"),
@@ -8634,9 +8888,11 @@ function App() {
                     // transparent, cropped from EVERYTHING..png). One word,
                     // never recreated with text.
                     React.createElement("img", {
-                        src: "assets/everything_logo.png",
+                        // V2.19 — the emblem sits here now; the wordmark moved to the
+                        // Today headline so a phone (which has no sidebar) shows it too.
+                        src: "assets/everything_emblem_mark.png",
                         alt: "EVERYTHING.",
-                        style: { display: "block", width: "100%", maxWidth: 174, height: "auto" },
+                        style: { display: "block", width: 54, height: "auto", margin: "2px 0 2px 2px" },
                         // If the PNG is missing, hide the img and reveal the text fallback
                         onError: (e) => { e.target.style.display = "none"; const fb = e.target.nextElementSibling; if (fb) fb.style.display = "block"; },
                     }),
@@ -8656,12 +8912,6 @@ function App() {
                 // stamp above the status line, instead of crowding the wordmark up
                 // top. Centered, modest size, quiet opacity: a colophon, not a logo.
                 React.createElement("div", { style: { marginTop: "auto", paddingTop: 14, borderTop: "1px solid rgba(255,255,255,0.07)", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 } },
-                    React.createElement("img", {
-                        src: "assets/everything_emblem.png",
-                        alt: "EVERYTHING. emblem",
-                        style: { width: 30, height: 30, objectFit: "contain", opacity: 0.85 },
-                        onError: (e) => { e.target.style.display = "none"; },
-                    }),
                     React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 7 } },
                         React.createElement("span", { style: { width: 5, height: 5, borderRadius: "50%", background: T.red } }),
                         React.createElement("span", { style: { fontSize: 9, color: "rgba(255,255,255,0.25)", letterSpacing: "0.06em", textTransform: "uppercase" } }, `${sceneCfg.label} · Ready`))),
@@ -8678,7 +8928,7 @@ function App() {
                 tab === "projects" && ProjectsView(),
                 tab === "lists" && ListsView(),
                 tab === "timeclock" && effectiveModules.timeclock && TimeClockView(),
-                tab === "settings" && React.createElement(SettingsView, { modules, onToggleModule: toggleModule, bottomBarModule, onPickBottomBarModule: pickBottomBarModule, onReplayTour: replayTour, onModuleTour: replayModuleTour, renderDoneHistory: DoneView, doneCount: completedToday.length, openDone: doneJump, onDoneJumpHandled: () => setDoneJump(false) })),
+                tab === "settings" && React.createElement(SettingsView, { modules, onToggleModule: toggleModule, bottomBarModule, onPickBottomBarModule: pickBottomBarModule, canInstall: !install.installed, onInstall: startInstall, onReplayTour: replayTour, onModuleTour: replayModuleTour, renderDoneHistory: DoneView, doneCount: completedToday.length, openDone: doneJump, onDoneJumpHandled: () => setDoneJump(false) })),
             modal && React.createElement(TaskModal, { task: modal, onSave: saveTask, onDelete: deleteTask, onClose: () => setModal(null) }),
             calModal && React.createElement(CalendarEventModal, { event: calModal, onSave: saveCalendarEvent, onDelete: deleteCalendarEvent, onClose: () => setCalModal(null) }),
             ideaEditModal && React.createElement(IdeaEditModal, { idea: ideaEditModal, onSave: saveIdeaEdit, onDelete: deleteIdeaFromModal, onClose: () => setIdeaEditModal(null) }),
@@ -8698,7 +8948,9 @@ function App() {
             React.createElement("datalist", { id: "ev-locations" }, [...new Set(calendarEvents.map(ev => (ev.location || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)).map(l => React.createElement("option", { key: l, value: l }))),
             showR14Notice && React.createElement(RemindersNotice, { onClose: dismissR14Notice }),
             lightboxAttachment && React.createElement(FilePreview, { attachment: lightboxAttachment, onClose: () => setLightboxAttachment(null) }),
-            tourOpen && React.createElement(GuidedTour, { setTab, onClose: closeTour }),
+            tourOpen && React.createElement(GuidedTour, { setTab, onClose: closeTour, steps: tourSteps, onAction: startInstall }),
+            installUi === "ask" && React.createElement(InstallAsk, { onInstall: startInstall, onClose: () => setInstallUi(null) }),
+            installUi === "guide" && React.createElement(InstallGuide, { onClose: () => setInstallUi(null) }),
             moduleTour && !tourOpen && React.createElement(GuidedTour, { key: moduleTour, steps: MODULE_TOURS[moduleTour], setTab, onClose: () => setModuleTour(null), onSkip: skipModuleTour })),
             // "— Night Desk" style caption anchored just under the poster frame —
             // desktop-only, same reasoning as the corner marks: there's no
