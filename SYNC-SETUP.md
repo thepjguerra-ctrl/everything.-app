@@ -132,6 +132,11 @@ No camera? Use **Copy the link** and paste it in the same place. The code holds
 your project address, its public key and your email. It never holds your password
 or your sign-in.
 
+**Forgot the sync password?** On any device that still syncs: **Settings → Sync →
+Change sync password**. You don't need the old one. It is separate from your login
+for the Supabase website, so changing that one does nothing here. Your other
+devices get signed out and ask for the new password; nothing on them is lost.
+
 The first time a device signs in, its data is merged with what's already in
 the cloud, the same way Import works, so nothing is replaced. After that,
 changes sync on their own.
