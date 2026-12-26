@@ -5,7 +5,11 @@ laptop on one copy of your data. It uses a free Supabase project that **you**
 create and own. The app never talks to anyone else's server, and nothing is
 sent anywhere until you connect and sign in on a device.
 
-Setup takes about ten minutes, once.
+Setup takes about ten minutes, once. The same steps, with a button for each
+page, are in the app under **Settings → Sync → Set up sync for the first time**.
+
+**Already syncing and adding a phone, iPad or laptop?** Skip all of this and go
+to [Add another device](#add-another-device).
 
 ## 1. Create the project
 
@@ -115,7 +119,18 @@ need to edit any email templates or set up an email sender.
    above, and the app refuses it anyway.
 2. In the app, go to **Settings → Sync**, paste both, and click **Connect**.
 3. Sign in with the email and password from step 3.
-4. Do the same on your other device.
+4. Add your other devices with the code below.
+
+### Add another device
+
+1. On the device that already syncs: **Settings → Sync → Add another device**.
+2. On the new one, open the app from its home screen (not in Safari, which keeps
+   its own separate data), then **Settings → Sync → Scan a code**.
+3. Point it at the code and type your sync password.
+
+No camera? Use **Copy the link** and paste it in the same place. The code holds
+your project address, its public key and your email. It never holds your password
+or your sign-in.
 
 The first time a device signs in, its data is merged with what's already in
 the cloud, the same way Import works, so nothing is replaced. After that,

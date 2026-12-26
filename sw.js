@@ -84,6 +84,8 @@ const SHELL_OPTIONAL = [
   // wordmark under the Today headline.
   './assets/everything_emblem_mark.png',
   './assets/everything_wordmark_dark.png',
+  // QR codes for Settings > Sync (V2.24). Loaded only when a code is shown or scanned.
+  './assets/qr.js',
 ].map((u) => new URL(u, self.location.href).href);
 
 // The app cannot boot without these, so a failure here fails the install and the
